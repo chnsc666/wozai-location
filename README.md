@@ -2,11 +2,6 @@
 
 一款为老年人设计的**定位 App**：打开即显示当前详细地址与经纬度。
 
-- 当前版本：**v1.0.23**（versionCode 144）
-- 包名：`com.wozai.app`
-- 兼容：Android 7.0 ~ 14（minSdk 24 / targetSdk 34）
-- 开源协议：[MIT](LICENSE)
-
 ---
 
 ## 功能特点
