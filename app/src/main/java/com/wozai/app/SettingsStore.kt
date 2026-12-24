@@ -21,6 +21,10 @@ object SettingsStore {
     private const val KEY_LOC_TIMEOUT = "loc_timeout_sec"
     private const val KEY_SMS_PERM_ASKED = "sms_perm_asked"
     private const val KEY_LOC_PERM_ASKED = "loc_perm_asked"
+    /** 朗读语速档位（百分比）：60～100，每 10 一档（60 = 慢速 0.6 倍，100 = 正常 1.0 倍） */
+    private const val KEY_TTS_RATE_PCT = "tts_rate_pct"
+    /** 旧版布尔键（只分慢/正常），仅用于升级时兼容读取 */
+    private const val KEY_TTS_SLOW = "tts_slow"
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
@@ -62,6 +66,33 @@ object SettingsStore {
     fun setAskedLocPermission(context: Context, asked: Boolean) {
         prefs(context).edit().putBoolean(KEY_LOC_PERM_ASKED, asked).apply()
     }
+
+    /** 朗读语速档位百分比：60～100 每 10 一档（60 = 慢速 0.6 倍，100 = 正常 1.0 倍） */
+    fun getTtsRatePercent(context: Context): Int {
+        val p = prefs(context)
+        val saved = p.getInt(KEY_TTS_RATE_PCT, 0)
+        if (saved in 60..100 && saved % 10 == 0) return saved
+        // 旧版存档的 0.4 / 0.5 档已取消，按最慢档 0.6 处理
+        if (saved == 40 || saved == 50) return 60
+        // 兼容老版本：之前选过「慢」按 0.7 倍算，否则正常
+        return if (p.getBoolean(KEY_TTS_SLOW, false)) 70 else 100
+    }
+
+    /** 设置朗读语速档位：只接受 60～100 的整十数，其余按正常 100 处理 */
+    fun setTtsRatePercent(context: Context, percent: Int) {
+        val pct = when {
+            percent in 60..100 && percent % 10 == 0 -> percent
+            percent == 40 || percent == 50 -> 60
+            else -> 100
+        }
+        prefs(context).edit()
+            .putInt(KEY_TTS_RATE_PCT, pct)
+            .putBoolean(KEY_TTS_SLOW, pct < 100) // 同步旧键，降级回老版本时仍是「慢」
+            .apply()
+    }
+
+    /** 朗读语速倍率：0.6f～1.0f，直接交给 TextToSpeech.setSpeechRate */
+    fun getTtsRate(context: Context): Float = getTtsRatePercent(context) / 100f
 
     /**
      * 丢弃旧版持久化的历史定位数据（地址/地标名、定位时间/来源均不再保存、不再显示）。
@@ -190,5 +221,125 @@ object SettingsStore {
         val sec = getLocTimeoutText(context).toLongOrNull()
         if (sec != null && sec > 0L) return sec.coerceIn(5L, 180L) * 1000L
         return suggestLocTimeoutSec(getLocIntervalText(context)) * 1000L
+    }
+
+    // ===== 邮箱设置（密码单独放 app_keys，排除云备份；其余放 app_settings） =====
+
+    private const val KEY_EMAIL_PASSWORD = "email_password"
+    private const val KEY_EMAIL_PREFIX = "email_prefix"
+    private const val KEY_EMAIL_DOMAIN = "email_domain"
+    private const val KEY_EMAIL_NICKNAME = "email_nickname"
+    private const val KEY_EMAIL_SUBJECT = "email_subject"
+    private const val KEY_EMAIL_TOS = "email_tos"
+    private const val KEY_EMAIL_HOST = "email_host"
+    private const val KEY_EMAIL_PORT = "email_port"
+    private const val KEY_EMAIL_SSL = "email_ssl"
+    private const val KEY_EMAIL_STARTTLS = "email_starttls"
+    private const val KEY_EMAIL_SEND_ON_SHARE = "email_send_on_share"
+    private const val KEY_EMAIL_AUTO_SHARE_ON_LAUNCH = "email_auto_share_on_launch"
+    private const val KEY_EMAIL_TOS_NICKNAMES = "email_tos_nicknames"
+
+    /** 发件邮箱前缀（固定域名时只存 @ 前面的部分；其他邮箱时直接存完整地址，域名记 EmailSender.OTHER） */
+    fun getEmailPrefix(context: Context): String =
+        prefs(context).getString(KEY_EMAIL_PREFIX, "") ?: ""
+
+    fun setEmailPrefix(context: Context, v: String) {
+        prefs(context).edit().putString(KEY_EMAIL_PREFIX, v.trim()).apply()
+    }
+
+    /** 发件邮箱域名：如 "@qq.com"；EmailSender.OTHER 表示「其他邮箱」 */
+    fun getEmailDomain(context: Context): String =
+        prefs(context).getString(KEY_EMAIL_DOMAIN, EmailSender.DOMAINS[0]) ?: EmailSender.DOMAINS[0]
+
+    fun setEmailDomain(context: Context, v: String) {
+        prefs(context).edit().putString(KEY_EMAIL_DOMAIN, v).apply()
+    }
+
+    /** 登录密码 / 授权码：单独存 app_keys，不随云备份 */
+    fun getEmailPassword(context: Context): String =
+        keyPrefs(context).getString(KEY_EMAIL_PASSWORD, "") ?: ""
+
+    fun setEmailPassword(context: Context, v: String) {
+        keyPrefs(context).edit().putString(KEY_EMAIL_PASSWORD, v.trim()).apply()
+    }
+
+    fun getEmailNickname(context: Context): String =
+        prefs(context).getString(KEY_EMAIL_NICKNAME, "") ?: ""
+
+    fun setEmailNickname(context: Context, v: String) {
+        prefs(context).edit().putString(KEY_EMAIL_NICKNAME, v.trim()).apply()
+    }
+
+    fun getEmailSubject(context: Context): String =
+        prefs(context).getString(KEY_EMAIL_SUBJECT, "") ?: ""
+
+    fun setEmailSubject(context: Context, v: String) {
+        prefs(context).edit().putString(KEY_EMAIL_SUBJECT, v.trim()).apply()
+    }
+
+    /** 收件人列表：按行保存，每行一个邮箱地址 */
+    fun getEmailRecipients(context: Context): List<String> =
+        (prefs(context).getString(KEY_EMAIL_TOS, "") ?: "")
+            .split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+
+    fun setEmailRecipients(context: Context, list: List<String>) {
+        prefs(context).edit().putString(KEY_EMAIL_TOS, list.joinToString("\n")).apply()
+    }
+
+    /** 收件人昵称：与收件人列表按下标一一对应，按行保存；空字符串表示该收件人不设昵称 */
+    fun getEmailRecipientNicknames(context: Context): List<String> =
+        (prefs(context).getString(KEY_EMAIL_TOS_NICKNAMES, "") ?: "")
+            .split('\n').map { it.trim() }
+
+    fun setEmailRecipientNicknames(context: Context, list: List<String>) {
+        prefs(context).edit().putString(KEY_EMAIL_TOS_NICKNAMES, list.joinToString("\n")).apply()
+    }
+
+    /** 其他邮箱：SMTP 主机 */
+    fun getEmailHost(context: Context): String =
+        prefs(context).getString(KEY_EMAIL_HOST, "") ?: ""
+
+    fun setEmailHost(context: Context, v: String) {
+        prefs(context).edit().putString(KEY_EMAIL_HOST, v.trim()).apply()
+    }
+
+    /** 其他邮箱：SMTP 端口字符串（回显用） */
+    fun getEmailPortText(context: Context): String =
+        prefs(context).getString(KEY_EMAIL_PORT, "") ?: ""
+
+    fun setEmailPortText(context: Context, v: String) {
+        prefs(context).edit().putString(KEY_EMAIL_PORT, v.trim()).apply()
+    }
+
+    /** 其他邮箱：开启 SSL（465 直连） */
+    fun getEmailSsl(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_EMAIL_SSL, true)
+
+    fun setEmailSsl(context: Context, v: Boolean) {
+        prefs(context).edit().putBoolean(KEY_EMAIL_SSL, v).apply()
+    }
+
+    /** 其他邮箱：开启 StartTLS（587 先明文再升级） */
+    fun getEmailStartTls(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_EMAIL_STARTTLS, false)
+
+    fun setEmailStartTls(context: Context, v: Boolean) {
+        prefs(context).edit().putBoolean(KEY_EMAIL_STARTTLS, v).apply()
+    }
+
+    /** 分享位置时发送邮件：开关开启后，首页点「分享位置」会在后台静默发一封位置邮件（默认关） */
+    fun getEmailSendOnShare(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_EMAIL_SEND_ON_SHARE, false)
+
+    fun setEmailSendOnShare(context: Context, v: Boolean) {
+        prefs(context).edit().putBoolean(KEY_EMAIL_SEND_ON_SHARE, v).apply()
+    }
+
+    /** APP 首次启动时自动分享：开关开启后，每次打开 APP 在首次定位成功时后台静默发一封位置邮件（默认关） */
+    fun getEmailAutoShareOnLaunch(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_EMAIL_AUTO_SHARE_ON_LAUNCH, false)
+
+    fun setEmailAutoShareOnLaunch(context: Context, v: Boolean) {
+        prefs(context).edit().putBoolean(KEY_EMAIL_AUTO_SHARE_ON_LAUNCH, v).apply()
     }
 }

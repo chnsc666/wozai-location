@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 搜星面板右上角的「真北/磁北」小角标 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <solid android:color="@color/card_bg" />
+    <stroke
+        android:width="1dp"
+        android:color="#D9DFE5" />
+    <corners android:radius="9dp" />
+</shape>

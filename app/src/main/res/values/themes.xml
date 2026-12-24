@@ -1,6 +1,37 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.ElderLocation" parent="Theme.AppCompat.Light.NoActionBar">
-        <item name="android:statusBarColor">#B71C1C</item>
+        <item name="android:statusBarColor">#A62020</item>
+    </style>
+
+    <!-- 坐标转换页（自用）：Material 3 中性底 + 深色状态栏图标 -->
+    <style name="Theme.CoordTool" parent="Theme.AppCompat.Light.NoActionBar">
+        <item name="android:statusBarColor">@color/m3_surface</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowBackground">@color/m3_surface</item>
+    </style>
+
+    <!-- 信号实时趋势页（自用）：整页浅底，背后主页数据完全不可见 -->
+    <style name="Theme.Trend" parent="Theme.AppCompat.Light.NoActionBar">
+        <item name="android:statusBarColor">@color/m3_surface</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowBackground">@color/m3_surface</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+
+    <!-- 基站信息页（自用）：浅底 -->
+    <style name="Theme.CellInfo" parent="Theme.AppCompat.Light.NoActionBar">
+        <item name="android:statusBarColor">@color/m3_surface</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowBackground">@color/m3_surface</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+
+    <!-- 子页面（卫星信息）：白底整页，状态栏与主界面一致 -->
+    <style name="Theme.SubPage" parent="Theme.AppCompat.Light.NoActionBar">
+        <item name="android:statusBarColor">#A62020</item>
+        <item name="android:windowBackground">#FFFFFF</item>
+        <item name="android:windowNoTitle">true</item>
     </style>
 </resources>

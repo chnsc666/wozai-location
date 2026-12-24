@@ -3,9 +3,9 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
-    android:background="#FDF6E3"
-    android:paddingStart="20dp"
-    android:paddingEnd="20dp"
+    android:background="#F2EFE8"
+    android:paddingStart="0dp"
+    android:paddingEnd="0dp"
     android:paddingTop="6dp"
     android:paddingBottom="20dp"
     android:gravity="center_horizontal">
@@ -15,21 +15,46 @@
         android:id="@+id/tvTitle"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:text="我现在的位置"
+        android:text="我 的 位 置"
         android:textSize="30sp"
-        android:textColor="#B71C1C"
+        android:textColor="#A62020"
         android:textStyle="bold"
         android:layout_marginTop="2dp" />
 
-    <!-- 状态提示 -->
-    <TextView
-        android:id="@+id/tvStatus"
-        android:layout_width="wrap_content"
+    <!-- 状态提示 + 网络定位角标：角标只在「结果已出」且来源是网络时显示 -->
+    <LinearLayout
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="正在定位…请稍等几秒"
-        android:textSize="23sp"
-        android:textColor="#37474F"
-        android:layout_marginTop="8dp" />
+        android:orientation="horizontal"
+        android:gravity="center"
+        android:layout_marginStart="20dp"
+        android:layout_marginEnd="20dp"
+        android:layout_marginTop="8dp">
+
+        <TextView
+            android:id="@+id/tvStatus"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:gravity="center"
+            android:text="正在定位…请稍等几秒"
+            android:textSize="18sp"
+            android:textColor="#37474F" />
+
+        <TextView
+            android:id="@+id/tvNetBadge"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:paddingLeft="9dp"
+            android:paddingRight="9dp"
+            android:paddingTop="3dp"
+            android:paddingBottom="3dp"
+            android:textSize="13sp"
+            android:background="@drawable/bg_net_badge_amber"
+            android:textColor="#854F0B"
+            android:visibility="gone" />
+    </LinearLayout>
 
     <!-- 信息区可滚动，保证小屏手机也能看全 -->
     <ScrollView
@@ -52,9 +77,15 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="vertical"
-                android:background="@drawable/card_bg"
-                android:padding="22dp"
-                android:layout_marginTop="18dp"
+                android:background="@drawable/card_bg_flat"
+                android:elevation="3dp"
+                android:paddingStart="22dp"
+                android:paddingEnd="22dp"
+                android:paddingTop="22dp"
+                android:paddingBottom="22dp"
+                android:layout_marginStart="12dp"
+                android:layout_marginEnd="12dp"
+                android:layout_marginTop="6dp"
                 android:layout_marginBottom="8dp">
 
                 <!-- 详细地址：高度随内容自动增高，长地址换行也不会被挤压错位 -->
@@ -84,7 +115,7 @@
                     android:lineSpacingExtra="3dp"
                     android:layout_marginTop="10dp" />
 
-                <!-- 分隔线：地址段 / 坐标段 -->
+                <!-- 分隔线：地址段 / 系统定位段（与下面两条同色 #CFD8DC） -->
                 <View
                     android:layout_width="match_parent"
                     android:layout_height="1dp"
@@ -92,13 +123,31 @@
                     android:layout_marginTop="18dp"
                     android:layout_marginBottom="18dp" />
 
-                <!-- 经纬度 -->
+                <!-- 系统定位短地址：只留路名 + 门牌，去掉省/市/区县；无标签、25sp、拿不到时显示占位短横线 -->
+                <TextView
+                    android:id="@+id/tvSystemShort"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="--"
+                    android:textSize="25sp"
+                    android:textColor="#212121"
+                    android:textStyle="bold" />
+
+                <!-- 分隔线：系统定位段 / 坐标段（颜色、粗细、上下间距与原有分隔线完全一致） -->
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:background="#CFD8DC"
+                    android:layout_marginTop="18dp"
+                    android:layout_marginBottom="18dp" />
+
+                <!-- 经纬度：25sp（比地址 28sp 略小，主次更清楚）；不参与 fitOneLine 自适应 -->
                 <TextView
                     android:id="@+id/tvLat"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="纬度: --"
-                    android:textSize="28sp"
+                    android:textSize="25sp"
                     android:textColor="#0D47A1"
                     android:textStyle="bold" />
 
@@ -107,7 +156,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="经度: --"
-                    android:textSize="28sp"
+                    android:textSize="25sp"
                     android:textColor="#0D47A1"
                     android:textStyle="bold"
                     android:layout_marginTop="6dp" />
@@ -147,6 +196,8 @@
         android:clickable="true"
         android:focusable="true"
         android:background="@drawable/btn_orange"
+        android:layout_marginStart="20dp"
+        android:layout_marginEnd="20dp"
         android:layout_marginTop="6dp"
         android:layout_marginBottom="6dp">
 
@@ -178,6 +229,8 @@
         android:clickable="true"
         android:focusable="true"
         android:background="@drawable/btn_wechat"
+        android:layout_marginStart="20dp"
+        android:layout_marginEnd="20dp"
         android:layout_marginTop="6dp"
         android:layout_marginBottom="8dp">
 
@@ -208,6 +261,8 @@
         android:clickable="true"
         android:focusable="true"
         android:background="@drawable/btn_blue"
+        android:layout_marginStart="20dp"
+        android:layout_marginEnd="20dp"
         android:layout_marginBottom="8dp">
 
         <ImageView

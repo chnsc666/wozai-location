@@ -336,36 +336,60 @@ object ReverseGeocoder {
     data class PoiResult(val name: String, val address: String, val lat: Double, val lng: Double)
 
     /**
+     * POI 搜索的失败原因。空列表不等于「没搜到」——可能是没填 Key、
+     * Key 失效或没网，界面要按原因给不同提示，不能让用户白改写法。
+     */
+    enum class PoiFail {
+        NONE,        // 有结果
+        NO_KEY,      // 高德、腾讯都没填 Key，请求压根没发出去
+        BAD_KEY,     // Key 无效 / 过期 / 类型不对 / 超限
+        NETWORK,     // 连不上、超时、返回非 200
+        NO_RESULT    // 联网正常，确实没这个地点
+    }
+
+    data class PoiOutcome(val list: List<PoiResult>, val fail: PoiFail)
+
+    /**
      * POI 搜索：按小区/地点名称找候选（供"按地址设定坐标"用）。
      * 用 POI 搜索而非地理编码 geocode/geo——后者不认小区名、会降级到"道路/乡镇"中心，
      * 导致偏差到隔壁。POI 搜索按名称返回真实地点，候选交由用户确认，避免匹配错。
      * 高德主、腾讯备；两家返回的都是 GCJ-02，这里转回 WGS-84 存储。
      * @param city 城市名；为空按全国搜（或由 API 自行排序）
      * @param strict 用户明确写了「××市」时为 true：高德按城市严格限定，避免模糊拆词搜到外地
-     * @return 候选列表（最多 8 个），全部失败返回空列表
+     * @return 候选列表（最多 8 个）+ 失败原因；有结果时 fail=NONE
      */
     fun searchPoi(
         context: Context, keyword: String, city: String = "", strict: Boolean = false
-    ): List<PoiResult> {
+    ): PoiOutcome {
         val kw = keyword.trim()
-        if (kw.isEmpty()) return emptyList()
+        if (kw.isEmpty()) return PoiOutcome(emptyList(), PoiFail.NO_RESULT)
         val c = city.trim()
+        val fails = mutableListOf<PoiFail>()
 
         // 优先高德
         val amapKey = SettingsStore.getAmapKey(context).trim()
         if (amapKey.isNotEmpty()) {
-            val list = searchPoiAmap(amapKey, kw, c, strict)
-            if (list.isNotEmpty()) return list
+            val r = searchPoiAmap(amapKey, kw, c, strict)
+            if (r.list.isNotEmpty()) return PoiOutcome(r.list, PoiFail.NONE)
+            fails.add(r.fail)
         }
 
         // 高德失败 → 腾讯备用
         val tencentKey = SettingsStore.getTencentKey(context).trim()
         if (tencentKey.isNotEmpty()) {
-            val list = searchPoiTencent(tencentKey, kw, c)
-            if (list.isNotEmpty()) return list
+            val r = searchPoiTencent(tencentKey, kw, c)
+            if (r.list.isNotEmpty()) return PoiOutcome(r.list, PoiFail.NONE)
+            fails.add(r.fail)
         }
 
-        return emptyList()
+        if (fails.isEmpty()) return PoiOutcome(emptyList(), PoiFail.NO_KEY)
+        // 取最有信息量的那条原因：能联网却没结果 > Key 有问题 > 网络问题
+        val fail = when {
+            fails.contains(PoiFail.NO_RESULT) -> PoiFail.NO_RESULT
+            fails.contains(PoiFail.BAD_KEY) -> PoiFail.BAD_KEY
+            else -> PoiFail.NETWORK
+        }
+        return PoiOutcome(emptyList(), fail)
     }
 
     /**
@@ -432,17 +456,21 @@ object ReverseGeocoder {
     }
 
     /** 高德 POI 搜索 place/text：返回名称/地址/GCJ-02 坐标 → 转 WGS-84 */
-    private fun searchPoiAmap(key: String, kw: String, city: String, strict: Boolean): List<PoiResult> {
+    private fun searchPoiAmap(key: String, kw: String, city: String, strict: Boolean): PoiOutcome {
         // 用户写了「××市」→ citylimit=true 严格限定在这个城市；
         // 只靠当前坐标推断 → false 仅优先本市，外地同名地点仍能搜到
         val scope = if (city.isNotBlank()) "&city=${enc(city)}&citylimit=$strict" else ""
         val url = "https://restapi.amap.com/v3/place/text" +
                 "?key=${enc(key)}&keywords=${enc(kw)}&offset=8&page=1$scope"
-        val body = httpGet(url) ?: return emptyList()
+        val body = httpGet(url) ?: return PoiOutcome(emptyList(), PoiFail.NETWORK)
         return try {
             val json = JSONObject(body)
-            if (json.optString("status") != "1") return emptyList()
-            val pois = json.optJSONArray("pois") ?: return emptyList()
+            // status!=1 都是请求被拒：Key 无效/类型不对/超限/参数错，网络是通的
+            if (json.optString("status") != "1") {
+                return PoiOutcome(emptyList(), PoiFail.BAD_KEY)
+            }
+            val pois = json.optJSONArray("pois")
+                ?: return PoiOutcome(emptyList(), PoiFail.NO_RESULT)
             val out = mutableListOf<PoiResult>()
             for (i in 0 until pois.length()) {
                 val p = pois.optJSONObject(i) ?: continue
@@ -459,24 +487,28 @@ object ReverseGeocoder {
                 ).filter { it.isNotBlank() }.distinct().joinToString(" ")
                 out.add(PoiResult(name, address, wgsLat, wgsLng))
             }
-            out
+            PoiOutcome(out, if (out.isEmpty()) PoiFail.NO_RESULT else PoiFail.NONE)
         } catch (e: Exception) {
-            emptyList()
+            // 拿到响应却解析失败，按网络/数据异常处理，不误报「没搜到」
+            PoiOutcome(emptyList(), PoiFail.NETWORK)
         }
     }
 
     /** 腾讯 POI 搜索 place/search：返回标题/地址/GCJ-02 坐标 → 转 WGS-84 */
-    private fun searchPoiTencent(key: String, kw: String, city: String): List<PoiResult> {
+    private fun searchPoiTencent(key: String, kw: String, city: String): PoiOutcome {
         // 同高德：有关键词里没写城市，就把搜索范围优先限定在当前城市
         val region = if (city.isNotBlank()) enc(city) else "%E5%85%A8%E5%9B%BD"
         val url = "https://apis.map.qq.com/ws/place/v1/search" +
                 "?keyword=${enc(kw)}&key=${enc(key)}&page_size=10&page_index=1" +
                 "&boundary=region($region,0)"
-        val body = httpGet(url) ?: return emptyList()
+        val body = httpGet(url) ?: return PoiOutcome(emptyList(), PoiFail.NETWORK)
         return try {
             val json = JSONObject(body)
-            if (json.optInt("status", -1) != 0) return emptyList()
-            val data = json.optJSONArray("data") ?: return emptyList()
+            if (json.optInt("status", -1) != 0) {
+                return PoiOutcome(emptyList(), PoiFail.BAD_KEY)
+            }
+            val data = json.optJSONArray("data")
+                ?: return PoiOutcome(emptyList(), PoiFail.NO_RESULT)
             val out = mutableListOf<PoiResult>()
             for (i in 0 until data.length()) {
                 val d = data.optJSONObject(i) ?: continue
@@ -489,9 +521,9 @@ object ReverseGeocoder {
                 val (wgsLat, wgsLng) = GeoUtils.gcj02ToWgs84(gcjLat, gcjLng)
                 out.add(PoiResult(name, d.optString("address"), wgsLat, wgsLng))
             }
-            out
+            PoiOutcome(out, if (out.isEmpty()) PoiFail.NO_RESULT else PoiFail.NONE)
         } catch (e: Exception) {
-            emptyList()
+            PoiOutcome(emptyList(), PoiFail.NETWORK)
         }
     }
 

@@ -7,4 +7,85 @@
     <color name="status_normal">#37474F</color>
     <color name="status_ok">#2E7D32</color>
     <color name="status_cache">#E65100</color>
+
+    <!-- 坐标小工具页面（旧配色，仅保留兼容，页面已改用 m3_* 一套） -->
+    <color name="page_bg">#F3F2EE</color>
+    <color name="card_bg">#FFFFFF</color>
+    <color name="line">#E4E4E0</color>
+    <color name="text_primary">#1F2429</color>
+    <color name="text_secondary">#5F5E5A</color>
+    <color name="text_hint">#B4B2A9</color>
+    <color name="accent">#185FA5</color>
+    <color name="accent_bg">#E6F1FB</color>
+    <color name="accent_line">#85B7EB</color>
+    <color name="input_red">#D73C2F</color>
+    <color name="field_bg">#F7F7F4</color>
+
+    <!-- ============================================================
+         Material 3 配色：坐标转换 / 基站信息 / 信号实时趋势 三个自用页面
+         只换颜色值，深色版放在 values-night/colors.xml，手机开夜间模式自动切。
+         老人主界面不用这套，固定浅色大红字。
+         ============================================================ -->
+
+    <!-- 表面层级：页面底 → 卡片 → 输入框（靠明度分层，不用阴影） -->
+    <color name="m3_surface">#F8F9FF</color>
+    <color name="m3_surface_container_lowest">#FFFFFF</color>
+    <color name="m3_surface_container_low">#F3F3FA</color>
+    <color name="m3_surface_container">#ECEDF4</color>
+    <color name="m3_surface_container_high">#E1E2EC</color>
+
+    <color name="m3_on_surface">#1A1C20</color>
+    <color name="m3_on_surface_variant">#5A5F6A</color>
+    <color name="m3_outline">#767B85</color>
+    <color name="m3_outline_variant">#C8CAD3</color>
+
+    <!-- 唯一强调色 -->
+    <color name="m3_primary">#0B57D0</color>
+    <color name="m3_on_primary">#FFFFFF</color>
+    <color name="m3_primary_container">#D9E2FF</color>
+    <color name="m3_on_primary_container">#0A3E8F</color>
+    <color name="m3_secondary_container">#DCE2F5</color>
+    <color name="m3_on_secondary_container">#2F3A55</color>
+
+    <!-- 曲线与网 -->
+    <color name="m3_chart">#1A73E8</color>
+    <color name="m3_chart_fill">#331A73E8</color>
+    <color name="m3_chart_max">#8AB36A</color>
+    <color name="m3_chart_min">#D08A78</color>
+
+    <!-- 五档等级：很差 / 较差 / 一般 / 良好 / 极好 -->
+    <color name="m3_grade_0">#A32D2D</color>
+    <color name="m3_grade_1">#993C1D</color>
+    <color name="m3_grade_2">#854F0B</color>
+    <color name="m3_grade_3">#3B6D11</color>
+    <color name="m3_grade_4">#0B7A5C</color>
+
+    <!-- 曲线背后五档色带 -->
+    <color name="m3_band_0">#FCEBEB</color>
+    <color name="m3_band_1">#FAECE7</color>
+    <color name="m3_band_2">#FAEEDA</color>
+    <color name="m3_band_3">#EAF3DE</color>
+    <color name="m3_band_4">#E1F5EE</color>
+
+    <!-- 「自动跟随」呼吸点 -->
+    <color name="m3_live_dot">#2E7D32</color>
+
+    <!-- ============================================================
+         方案 A「薄色分层」：三个分区各一个低饱和色相
+         规则：只有分组容器上色，里面的数据块永远白底。
+         深色值在 values-night/colors.xml。
+         ============================================================ -->
+    <!-- 蓝 · 原始坐标 / SIM 信息 -->
+    <color name="sec_blue">#12457F</color>
+    <color name="sec_blue_strong">#0F3D8C</color>
+    <color name="sec_blue_bg">#E3EEFE</color>
+    <!-- 青 · 高德腾讯坐标 / 当前小区 -->
+    <color name="sec_teal">#00524B</color>
+    <color name="sec_teal_bg">#DDF0EC</color>
+    <!-- 紫 · 百度坐标 / 信号质量 -->
+    <color name="sec_purple">#43277F</color>
+    <color name="sec_purple_bg">#EDE6F9</color>
+    <!-- 中性 · 距离 / 辅助信息 -->
+    <color name="sec_neutral_fg">#3E4553</color>
+    <color name="sec_neutral_bg">#EFF2F7</color>
 </resources>

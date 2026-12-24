@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 夜间模式：与 values/colors.xml 同名，只换颜色值，不另画一套界面。
+         手机开「深色/夜间模式」时系统自动用这一套，App 内不加开关。 -->
+
+    <color name="m3_surface">#111318</color>
+    <color name="m3_surface_container_lowest">#16181D</color>
+    <color name="m3_surface_container_low">#1A1B21</color>
+    <color name="m3_surface_container">#23252C</color>
+    <color name="m3_surface_container_high">#2A2D34</color>
+
+    <color name="m3_on_surface">#E6E1E5</color>
+    <color name="m3_on_surface_variant">#A8ADB8</color>
+    <color name="m3_outline">#8D919B</color>
+    <color name="m3_outline_variant">#3F434B</color>
+
+    <color name="m3_primary">#A8C7FA</color>
+    <color name="m3_on_primary">#062E6F</color>
+    <color name="m3_primary_container">#1E3A66</color>
+    <color name="m3_on_primary_container">#D7E3FF</color>
+    <color name="m3_secondary_container">#333A4D</color>
+    <color name="m3_on_secondary_container">#DCE2F5</color>
+
+    <color name="m3_chart">#A8C7FA</color>
+    <color name="m3_chart_fill">#4DA8C7FA</color>
+    <color name="m3_chart_max">#9BCD7B</color>
+    <color name="m3_chart_min">#FFB4A4</color>
+
+    <color name="m3_grade_0">#FF9B90</color>
+    <color name="m3_grade_1">#FFB59B</color>
+    <color name="m3_grade_2">#FFD18A</color>
+    <color name="m3_grade_3">#9BD48C</color>
+    <color name="m3_grade_4">#7FD89B</color>
+
+    <color name="m3_band_0">#2A1B1B</color>
+    <color name="m3_band_1">#2A211A</color>
+    <color name="m3_band_2">#2A2416</color>
+    <color name="m3_band_3">#1E2A18</color>
+    <color name="m3_band_4">#16291F</color>
+
+    <color name="m3_live_dot">#7FD89B</color>
+
+    <!-- 方案 A 分区色：底色调暗，文字提亮，对比度与浅色版一致 -->
+    <color name="sec_blue">#A8C7FA</color>
+    <color name="sec_blue_strong">#C7DBFF</color>
+    <color name="sec_blue_bg">#12243A</color>
+    <color name="sec_teal">#7FD8CB</color>
+    <color name="sec_teal_bg">#0E2A26</color>
+    <color name="sec_purple">#C9B6F5</color>
+    <color name="sec_purple_bg">#221A33</color>
+    <color name="sec_neutral_fg">#A8ADB8</color>
+    <color name="sec_neutral_bg">#1C1E24</color>
+</resources>

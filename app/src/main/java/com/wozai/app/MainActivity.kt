@@ -15,15 +15,20 @@ import android.content.pm.PackageManager
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.location.Geocoder
+import android.location.GnssStatus
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.media.AudioAttributes
+import android.media.MediaPlayer
+import android.media.PlaybackParams
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
 import android.provider.MediaStore
 import android.provider.Settings
 import android.telephony.SmsManager
@@ -31,28 +36,41 @@ import android.telephony.SubscriptionManager
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.text.InputType
+import android.text.method.PasswordTransformationMethod
 import android.text.Spannable
 import android.text.SpannableString
 import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.BackgroundColorSpan
+import android.text.style.ForegroundColorSpan
 import android.text.style.RelativeSizeSpan
 import android.text.TextPaint
 import android.text.style.StyleSpan
 import android.util.TypedValue
 import android.view.MotionEvent
+import android.view.GestureDetector
+import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.SwitchCompat
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.sqrt
 
 /**
  * 定位助手：打开 App 即显示当前位置（详细地址 + 经纬度 + 网络小区信息）。
@@ -68,7 +86,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvLat: TextView
     private lateinit var tvLng: TextView
     private lateinit var tvStatus: TextView
+    private lateinit var tvNetBadge: TextView
     private lateinit var tvFixTime: TextView
+    private lateinit var tvSystemShort: TextView
     private lateinit var tvCell: TextView
     private lateinit var btnRefresh: LinearLayout
     private lateinit var btnWechat: LinearLayout
@@ -77,24 +97,126 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvSpeak: TextView
 
     private lateinit var locationManager: LocationManager
+
+    /** 最后一次定位的精度/海拔/速度/来源；系统没上报时保留无效值，界面显示 -- */
+    private var lastAccuracy = -1f
+    private var lastAltitude = Double.NaN
+    private var lastSpeed = Float.NaN
+    private var lastProvider = ""
+    /** 定位总开关关闭时地址栏显示的结论；开关重新打开后靠它判断要不要恢复「获取中…」 */
+    private val noServiceText = "“定位服务”开关未打开"
+    /** 定位请求开始时刻，用它算首次定位耗时 */
+    private var locationStartMs = 0L
+    private var firstFixElapsedMs = -1L
+
     /** 地址解析专用单线程，保证同一时刻只解析一个坐标 */
     private val geocodeExecutor = Executors.newSingleThreadExecutor()
     /** POI 搜索/地图对比专用线程：与地址解析分开，手动搜索时不会排在定位解析后面干等 */
     private val poiExecutor = Executors.newSingleThreadExecutor()
+    /** 系统 Geocoder 短地址专用线程：独立并行，绝不拖慢高德/腾讯主地址解析 */
+    private val shortAddrExecutor = Executors.newSingleThreadExecutor()
     /** 时间格式化复用一个实例，避免每次显示/分享都 new SimpleDateFormat */
     private val fixTimeFormat = SimpleDateFormat("MM-dd HH:mm:ss", Locale.CHINA)
 
     /** 系统语音朗读（TTS）：只朗读详细地址文字 */
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+    /** 当前默认语音引擎包名（初始化成功后读取），用于语速适配与日志 */
+    private var ttsEnginePackage = ""
     private var isSpeaking = false
+    /** 语速弹窗里正在试听示例句（utteranceId = tts_preview） */
+    @Volatile private var previewSpeaking = false
+    /** TTS 初始化自愈：onCreate 那次失败后仍可重建，不再永远卡在「正在准备」 */
+    private var ttsInitInFlight = false
+    private var ttsInitRetry = 0
+    private var ttsPendingEngine: TextToSpeech? = null
+    /** 引擎没就绪时先存下这次要读的内容，初始化成功后自动补播 */
+    private var pendingSpeak: Pair<String, String>? = null
+    /**
+     * 引擎假死自愈：系统 TTS 是独立进程，放久后可能被回收，但 App 手里的 tts 对象还在。
+     * 这时 speak() 照常调用却不出声、也不回调。发起后 2.5 秒内若一个回调都没有，
+     * 就判定假死，关掉旧对象重建引擎，并把这句话补播一次。
+     */
+    @Volatile private var ttsCallbackSeen = false
+    @Volatile private var ttsDeadRebuildCount = 0
+    private var ttsWatchText: String? = null
+    private var ttsWatchId: String? = null
+    /** 上次引擎可用的时刻：回前台若隔太久，先静默重建，避免放久后第一次点必失败 */
+    private var ttsLastActiveAt = 0L
+    private val ttsAliveWatch = Runnable {
+        if (ttsCallbackSeen || ttsWatchText == null) return@Runnable
+        val text = ttsWatchText ?: return@Runnable
+        val id = ttsWatchId ?: return@Runnable
+        ttsWatchText = null
+        ttsWatchId = null
+        if (ttsDeadRebuildCount >= 1) {
+            notifyTtsUnavailable()
+            return@Runnable
+        }
+        ttsDeadRebuildCount++
+        // resetSpeakButton 会把朗读期间暂存的位置补刷到界面，补播内容按补刷后的屏幕重新取
+        resetSpeakButton()
+        pendingSpeak = speakRetryText(id, text) to id
+        initTts(force = true)
+    }
     /** 播放超时兜底：个别引擎不回调 onDone 会卡在「停止播放」，到点强制复位 */
     private val speakTimeout = Runnable {
         if (isSpeaking) {
-            AppLogger.log("TTS", "播放超时兜底，强制复位按钮")
+            // 1.0 直读不经过 MediaPlayer，复位前让引擎也停下，避免按钮已复位声音还在响
+            try { tts?.stop() } catch (_: Exception) { }
             resetSpeakButton()
         }
     }
+    /** 初始化兜底：个别引擎 onInit 不回调，5 秒后重建一次，不让用户无限等待 */
+    private val ttsInitTimeout = Runnable {
+        if (!ttsInitInFlight) return@Runnable
+        ttsInitInFlight = false
+        ttsInitRetry++
+        try { ttsPendingEngine?.shutdown() } catch (_: Exception) { }
+        ttsPendingEngine = null
+        if (ttsInitRetry <= 1) initTts(force = true) else notifyTtsUnavailable()
+    }
+
+    /**
+     * 方案 C：小米/系统语音引擎（com.xiaomi.mibrain.speech）的 setSpeechRate 不认小于 1.0 的倍率
+     * （实测直传 0.4～1.0 全部等价于原生 1.0 倍），有效区间只有 1～5 且只快不慢。
+     * 因此对它改为：0.6～0.9 时先 synthesizeToFile 合成一段临时 wav，再用 MediaPlayer 按滑块倍率
+     * 慢放（保持音高）；1.0 则与旧版本一样直接 speak() 正常朗读。其他引擎仍直接 speak()。
+     */
+    private class SynthJob(
+        val utteranceId: String,   // 传给引擎合成用的 id（synth_ 前缀）
+        val logicalId: String,     // 业务 id：address_tts / short_tts / coord_tts / tts_preview
+        val text: String,
+        val rate: Float,           // 0.6～1.0 倍速
+        val file: File,            // 临时 wav
+        val preview: Boolean       // true = 语速弹窗试听
+    )
+    @Volatile private var synthJob: SynthJob? = null
+    private var mediaPlayer: MediaPlayer? = null
+    private var synthSeq = 0
+    private val synthPrefix = "synth_"
+
+    // ---- 朗读高亮（v0.9.94）：读到哪行，哪行变品牌红 + 淡黄底 ----
+    /** 一次朗读的高亮方案：目标 View、朗读时的纯文本、prefixLen 是朗读文本里显示文字前面的字数 */
+    private class SpeakHlPlan(
+        val views: List<TextView>,
+        val plains: List<String>,
+        val utteranceId: String,
+        val prefixLen: Int,
+        val coordSplit: Int
+    ) {
+        constructor(view: TextView, plain: String, utteranceId: String, prefixLen: Int) :
+                this(listOf(view), listOf(plain), utteranceId, prefixLen, -1)
+    }
+
+    private var hlPlan: SpeakHlPlan? = null
+    /** 已高亮的行号（单段）或段索引（经纬度两段），-1 表示还没高亮 */
+    private var hlActive = -1
+    /** 引擎是否已经回调过 onRangeStart（逐字/逐词位置） */
+    private var hlGotRange = false
+    private var hlFallback: Runnable? = null
+    private val hlTextColor = 0xFFA62020.toInt()   // 品牌红（与标题/状态栏一致）
+    private val hlBgColor = 0xFFFFF3D4.toInt()     // 淡黄底纹
 
     private var currentLat: Double = 0.0
     private var currentLng: Double = 0.0
@@ -103,16 +225,38 @@ class MainActivity : AppCompatActivity() {
     /** 当前地址来源（高德/腾讯/系统）；定位时间前展示，与定位时间一起持久化 */
     private var addressSource = ""
     private var hasFix = false
+    /** 「分享位置时发送邮件」后台发送中标记，防止重复点按叠发 */
+    @Volatile private var shareEmailSending = false
     /** 是否拿到过「实时」定位：系统缓存的上次位置不算，避免一进 App 就谎报定位成功 */
     private var hasRealFix = false
     private var lastCell: CellSnapshot? = null
     private var geocodeSeq = 0
+    /** 系统短地址查询序号：只显示最新一次定位的结果，避免旧坐标回填 */
+    private var systemShortSeq = 0
     /** 逆地理去重：上一次真正发起地址解析的坐标与时间，避免多 provider 短时间内重复请求 */
     private var lastGeoLat = 0.0
     private var lastGeoLng = 0.0
     private var lastGeoAt = 0L
     /** 最近一次解析到的地图地标名（如小区/园区/POI），仅本次会话有效，用于分享链接显示实际地名 */
     private var currentPlaceName = ""
+
+    // ---- 朗读期间冻结位置显示（v0.9.97）：读的时候定位照常收，结果只进暂存区，读完一次性补刷 ----
+    // 目的：朗读时屏幕上的地址/经纬度和耳朵里听到的保持完全一致，高亮也不会被定位刷新冲掉。
+    /** 朗读期间暂存的最新坐标；NaN 表示朗读期间没有需要补刷的坐标（与地址同源，去重跳过时不记） */
+    private var pendingLat = Double.NaN
+    private var pendingLng = Double.NaN
+    /** 朗读期间暂存的详细地址 / 短地址 / 状态文案：null 表示没有变化 */
+    private var pendingAddress: String? = null
+    private var pendingShort: String? = null
+    private var pendingStatusText: String? = null
+    private var pendingStatusColorRes = 0
+    /** 朗读期间暂存的定位时间 / 地址来源 / 地标名；0 或空表示没有变化 */
+    private var pendingFixTime = 0L
+    private var pendingAddressSource = ""
+    private var pendingPlaceName = ""
+    /** 朗读期间有定位回调，基站信息需要读完补读一次 */
+    private var pendingCellDirty = false
+
     /** 定位监听是否已注册：切后台注销、回前台恢复，避免重复注册 */
     private var isListening = false
     /** 手动定位模式（定位间隔留空）：只定位一次，不注册周期性回调；点刷新/回前台才重新定位 */
@@ -170,6 +314,14 @@ class MainActivity : AppCompatActivity() {
     /** 系统定位回调：GPS / 基站 / WiFi 任一来源有结果都会进来 */
     private val locationListener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
+            // 记录精度/海拔/速度/来源供搜星面板显示；系统没上报就留无效值，界面显示 --
+            lastAccuracy = if (location.hasAccuracy()) location.accuracy else -1f
+            lastAltitude = if (location.hasAltitude()) location.altitude else Double.NaN
+            lastSpeed = if (location.hasSpeed()) location.speed else Float.NaN
+            lastProvider = location.provider ?: ""
+            if (firstFixElapsedMs < 0L && locationStartMs > 0L) {
+                firstFixElapsedMs = System.currentTimeMillis() - locationStartMs
+            }
             showLocation(location.latitude, location.longitude)
             // 手动模式：拿到第一个实时定位后就注销监听，不再周期性刷新，
             // 直到用户点「重新定位」或重新回到前台才定位下一次。
@@ -184,8 +336,99 @@ class MainActivity : AppCompatActivity() {
         override fun onProviderEnabled(provider: String) {}
 
         override fun onProviderDisabled(provider: String) {
-            setStatus("请打开手机“位置信息”开关")
+            setStatus("请打开手机设置“定位服务”开关")
         }
+    }
+
+    /**
+     * ②③ 快速刷新：独立一路 2 秒定位，只更新「短地址」和「经纬度」。
+     * 详细地址（①）与运营商/基站（④）仍走主定位回调，按 Key 里的定位间隔走，互不影响。
+     * 只在 App 前台注册，切后台或退出立即注销，不做后台常驻。
+     */
+    private val fastLocationListener = object : LocationListener {
+        override fun onLocationChanged(location: Location) {
+            applyFastFix(location.latitude, location.longitude)
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+
+        override fun onProviderEnabled(provider: String) {}
+
+        override fun onProviderDisabled(provider: String) {}
+    }
+
+    /** 快刷监听是否已注册 */
+    private var fastListening = false
+    /** 上一次快刷触发短地址查询的时刻（毫秒） */
+    private var fastGeoAt = 0L
+    /** 上一次快刷触发短地址查询的坐标，用于判断有没有真的移动 */
+    private var fastGeoLat = 0.0
+    private var fastGeoLng = 0.0
+
+    /**
+     * 快刷一路拿到的坐标：只更新短地址，不动经纬度、状态栏、详细地址与基站。
+     * 经纬度与详细地址同属「主定位」那一套（跟长地址一起去重），快刷不再改动，
+     * 避免末位数字每 2 秒跳一次。
+     */
+    private fun applyFastFix(lat: Double, lng: Double) {
+        if (isFinishing || isDestroyed) return
+        if (!::tvSystemShort.isInitialized) return
+
+        // 短地址是查出来的，不能每 2 秒都去查：站原地不动不重复查，
+        // 移动超过 5 米才重查，并且最快 2 秒一次，避免 Geocoder 被限流。
+        val now = System.currentTimeMillis()
+        val moved = metersBetween(lat, lng, fastGeoLat, fastGeoLng)
+        if (fastGeoAt != 0L && now - fastGeoAt < FAST_REFRESH_MS && moved < 5.0) return
+        // 主定位那条路刚查过就别重复查（两条路会在启动瞬间同时拿到 fix）
+        if (now - lastGeoAt < 1500L) return
+        fastGeoAt = now
+        fastGeoLat = lat
+        fastGeoLng = lng
+        val seq = ++systemShortSeq
+        shortAddrExecutor.execute {
+            val short = systemGeocodeShort(lat, lng)
+            runOnUiThread {
+                if (seq == systemShortSeq) showShort(short)
+            }
+        }
+    }
+
+    /** 两点间近似距离（米）：短距离判断足够用，不需要大地线公式 */
+    private fun metersBetween(lat1: Double, lng1: Double, lat2: Double, lng2: Double): Double {
+        val dLat = (lat1 - lat2) * 111320.0
+        val dLng = (lng1 - lng2) * 111320.0 * Math.cos(Math.toRadians(lat1))
+        return Math.sqrt(dLat * dLat + dLng * dLng)
+    }
+
+    /** 注册 2 秒快刷（经纬度 / 短地址）；没权限或定位开关关着就静默跳过 */
+    @SuppressLint("MissingPermission")
+    private fun startFastLocation() {
+        if (fastListening) return
+        if (!hasLocPermission()) return
+        try {
+            val providers = listOf(
+                LocationManager.GPS_PROVIDER,
+                LocationManager.NETWORK_PROVIDER
+            ).filter { locationManager.isProviderEnabled(it) }
+            if (providers.isEmpty()) return
+            providers.forEach { provider ->
+                locationManager.requestLocationUpdates(
+                    provider, FAST_REFRESH_MS, 0f, fastLocationListener, mainLooper
+                )
+            }
+            fastListening = true
+        } catch (e: Exception) {
+            AppLogger.log("LOC", "2 秒快刷注册失败：${e.message}")
+        }
+    }
+
+    private fun stopFastLocation() {
+        if (!fastListening) return
+        try {
+            locationManager.removeUpdates(fastLocationListener)
+        } catch (_: Exception) { }
+        fastListening = false
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -202,7 +445,9 @@ class MainActivity : AppCompatActivity() {
         tvLat = findViewById(R.id.tvLat)
         tvLng = findViewById(R.id.tvLng)
         tvStatus = findViewById(R.id.tvStatus)
+        tvNetBadge = findViewById(R.id.tvNetBadge)
         tvFixTime = findViewById(R.id.tvFixTime)
+        tvSystemShort = findViewById(R.id.tvSystemShort)
         tvCell = findViewById(R.id.tvCell)
         btnRefresh = findViewById(R.id.btnRefresh)
         btnWechat = findViewById(R.id.btnWechat)
@@ -211,9 +456,20 @@ class MainActivity : AppCompatActivity() {
 
         locationManager = getSystemService(LOCATION_SERVICE) as LocationManager
 
-        btnRefresh.setOnClickListener { requestLocation() }
+        // 防误触：1.5 秒内的连点只响应第一次，避免老人手抖造成重复定位 / TTS 反复重启
+        fun debouncedClick(action: () -> Unit): android.view.View.OnClickListener {
+            var lastClickAt = 0L
+            return android.view.View.OnClickListener {
+                val now = System.currentTimeMillis()
+                if (now - lastClickAt >= 1500L) {
+                    lastClickAt = now
+                    action()
+                }
+            }
+        }
+        btnRefresh.setOnClickListener(debouncedClick { requestLocation() })
         btnWechat.setOnClickListener { showShareChooser() }
-        btnSpeak.setOnClickListener { speakAddress() }
+        btnSpeak.setOnClickListener(debouncedClick { speakAddress() })
 
         // 地址交互（回到 1.3.0 干净基线）：点按=朗读地址，长按=直接打开高德地图。
         // 无提示文字、无下划线，布局字号完全不动。长按返回 true 消费掉，不触发点按朗读。
@@ -223,9 +479,49 @@ class MainActivity : AppCompatActivity() {
             true
         }
 
-        // 经纬度：点按朗读经纬度（和「播放位置」共用同一套 TTS）
+        // 第二行（系统定位短地址）：点按只朗读这一行文字，不带「您的位置：」前缀。
+        tvSystemShort.setOnClickListener { speakShortAddress() }
+
+        // 经纬度：点按朗读经纬度（和「播放位置」共用同一套 TTS）；
+        // 长按弹出搜星面板，返回 true 消费掉，不触发点按朗读。
         tvLat.setOnClickListener { speakCoordinates() }
         tvLng.setOnClickListener { speakCoordinates() }
+        tvLat.setOnLongClickListener { openSatellite(); true }
+        tvLng.setOnLongClickListener { openSatellite(); true }
+
+        // 基站详情入口：长按第一行开头的「运营商」三个字，或第二行开头的「基站」两个字，都弹面板。
+        // 记下按下坐标，长按回调里用当前字号量出词的宽度与行高做范围判断，
+        // 按在词后面的内容上不触发。
+        var cellDownX = 0f
+        var cellDownY = 0f
+        tvCell.setOnTouchListener { _, event ->
+            if (event.action == MotionEvent.ACTION_DOWN) {
+                cellDownX = event.x
+                cellDownY = event.y
+            }
+            false // 不消费，交给系统识别长按
+        }
+        tvCell.setOnLongClickListener {
+            val text = tvCell.text?.toString().orEmpty()
+            val paint = tvCell.paint
+            val fm = paint.fontMetrics
+            val lineHeight = fm.descent - fm.ascent
+            val firstLineEnd = tvCell.paddingTop + lineHeight * 1.2f
+            val inX = cellDownX >= tvCell.paddingLeft
+            // 第一行「运营商」三个字
+            val hitOperator = text.startsWith("运营商") &&
+                    cellDownY <= firstLineEnd &&
+                    inX && cellDownX <= tvCell.paddingLeft + paint.measureText("运营商")
+            // 第二行「基站」两个字
+            val hitCell = text.contains("\n基站:") &&
+                    cellDownY > firstLineEnd &&
+                    cellDownY <= tvCell.paddingTop + lineHeight * 2.4f &&
+                    inX && cellDownX <= tvCell.paddingLeft + paint.measureText("基站")
+            if (hitOperator || hitCell) {
+                openCellInfo()
+                true // 消费掉，避免误触发其它手势
+            } else false
+        }
 
         // 设置菜单入口：只有长按标题第一个字「我」才弹，避免误触整行标题。
         // 记录按下的横坐标，长按回调里用 Paint 量出「我」字宽度做范围判断。
@@ -288,36 +584,406 @@ class MainActivity : AppCompatActivity() {
      * setLanguage 检测常误报“缺语音数据/不支持”，实际却能正常朗读，
      * 严格判断反而会把本来可用的引擎挡掉。这里只管初始化成功即可朗读。
      */
-    private fun initTts() {
-        val holder = arrayOfNulls<TextToSpeech>(1)
-        holder[0] = TextToSpeech(this) { status ->
-            val engine = holder[0] ?: return@TextToSpeech
+    private fun initTts(force: Boolean = false) {
+        if (tts != null && !force) return
+        if (ttsInitInFlight && !force) return
+        // 重建前先关掉旧对象，避免多个引擎实例并存
+        btnSpeak.removeCallbacks(ttsInitTimeout)
+        try { ttsPendingEngine?.shutdown() } catch (_: Exception) { }
+        ttsPendingEngine = null
+        if (force) {
+            try { tts?.shutdown() } catch (_: Exception) { }
+            tts = null
+            ttsReady = false
+            ttsEnginePackage = ""
+        }
+        ttsInitInFlight = true
+
+        var engineRef: TextToSpeech? = null
+        var earlyStatus: Int? = null
+        var handled = false
+
+        fun finish(status: Int, engine: TextToSpeech) {
+            if (handled) return
+            handled = true
+            ttsInitInFlight = false
+            btnSpeak.removeCallbacks(ttsInitTimeout)
+            ttsPendingEngine = null
             if (status == TextToSpeech.SUCCESS) {
                 // 尝试设为中文；即便返回值不理想也不拦截，系统设置里已配好中文语音
                 try { engine.setLanguage(Locale.CHINA) } catch (_: Exception) { }
                 engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(utteranceId: String?) {}
-                    override fun onDone(utteranceId: String?) { runOnUiThread { resetSpeakButton() } }
+                    override fun onStart(utteranceId: String?) {
+                        val job = synthJob
+                        // 方案 C：合成开始（真正的播放由 MediaPlayer 负责，不在这里做高亮兜底）
+                        if (utteranceId != null && job != null && job.utteranceId == utteranceId) {
+                            ttsCallbackSeen = true
+                            ttsLastActiveAt = System.currentTimeMillis()
+                            ttsDeadRebuildCount = 0
+                            return
+                        }
+                        if (utteranceId != null && utteranceId.startsWith(synthPrefix)) return
+                        ttsCallbackSeen = true
+                        ttsLastActiveAt = System.currentTimeMillis()
+                        // 新引擎已正常回调，之前的假死重建记录清零，下次再假死仍可自愈
+                        ttsDeadRebuildCount = 0
+                        runOnUiThread {
+                            if (isSpeaking && utteranceId != null) scheduleHlFallback(utteranceId)
+                        }
+                    }
+                    /** 系统回报「当前读到第几个字」：用来让高亮跟着声音逐行移动（API 24+） */
+                    override fun onRangeStart(utteranceId: String?, start: Int, end: Int, frame: Int) {
+                        ttsCallbackSeen = true
+                        ttsLastActiveAt = System.currentTimeMillis()
+                        runOnUiThread {
+                            val plan = hlPlan ?: return@runOnUiThread
+                            if (!isSpeaking || utteranceId == null || plan.utteranceId != utteranceId) {
+                                return@runOnUiThread
+                            }
+                            hlGotRange = true
+                            hlFallback?.let { tvAddress.removeCallbacks(it) }
+                            hlFallback = null
+                            applySpeakRange(start)
+                        }
+                    }
+                    override fun onDone(utteranceId: String?) {
+                        val job = synthJob
+                        // 方案 C：合成完成 → 交给 MediaPlayer 按滑块倍率播放
+                        if (utteranceId != null && job != null && job.utteranceId == utteranceId) {
+                            ttsCallbackSeen = true
+                            ttsLastActiveAt = System.currentTimeMillis()
+                            runOnUiThread { startMediaPlayback(job) }
+                            return
+                        }
+                        if (utteranceId != null && utteranceId.startsWith(synthPrefix)) {
+                            // 已被停止/替换的旧合成任务回调，忽略，不能影响当前新的朗读
+                            return
+                        }
+                        ttsCallbackSeen = true
+                        runOnUiThread {
+                            if (utteranceId == "tts_preview") {
+                                previewSpeaking = false
+                                return@runOnUiThread
+                            }
+                            // 仅自然播完才提示：手动点停止/切后台/超时兜底都会先把 isSpeaking
+                            // 置 false，它们触发的 onDone 不弹「读完了」，避免误导老人。
+                            if (isSpeaking) bigToast("读完了")
+                            resetSpeakButton()
+                        }
+                    }
                     @Deprecated("Deprecated in Java")
-                    override fun onError(utteranceId: String?) { runOnUiThread { resetSpeakButton() } }
+                    override fun onError(utteranceId: String?) {
+                        handleTtsError(utteranceId, -1)
+                    }
                     override fun onError(utteranceId: String?, errorCode: Int) {
-                        runOnUiThread { resetSpeakButton() }
+                        handleTtsError(utteranceId, errorCode)
                     }
                 })
                 tts = engine
                 ttsReady = true
-                AppLogger.log("TTS", "初始化成功")
+                ttsInitRetry = 0
+                ttsLastActiveAt = System.currentTimeMillis()
+                // 记录当前默认引擎包名：小爱语音引擎的语速刻度与标准不同，需要按引擎换算
+                ttsEnginePackage = try { engine.defaultEngine ?: "" } catch (_: Exception) { "" }
+                // 之前点过但引擎没就绪的那一句，就绪后自动补播
+                val pending = pendingSpeak
+                pendingSpeak = null
+                if (pending != null) speakText(pending.first, pending.second)
             } else {
                 ttsReady = false
-                AppLogger.log("TTS", "初始化失败 status=$status")
+                try { engine.shutdown() } catch (_: Exception) { }
+                if (pendingSpeak != null) notifyTtsUnavailable()
+            }
+        }
+
+        val listener = TextToSpeech.OnInitListener { status ->
+            val e = engineRef
+            if (e == null) earlyStatus = status else finish(status, e)
+        }
+        val created = TextToSpeech(this, listener)
+        engineRef = created
+        ttsPendingEngine = created
+        // 竞态兜底：回调若早于构造返回，这里补处理，不再直接丢弃
+        earlyStatus?.let { finish(it, created) }
+        if (!handled) btnSpeak.postDelayed(ttsInitTimeout, 5_000L)
+    }
+
+    /** 引擎确实不可用时给明确指引，不再无限显示「正在准备」 */
+    private fun notifyTtsUnavailable() {
+        pendingSpeak = null
+        resetSpeakButton()
+        bigToast("系统语音引擎未就绪，请到系统设置「文字转语音」检查默认引擎")
+    }
+
+    private fun resetSpeakButton() {
+        val wasSpeaking = isSpeaking
+        isSpeaking = false
+        clearSpeakHighlight()
+        tvSpeak.text = "播放位置"
+        btnSpeak.removeCallbacks(speakTimeout)
+        // 手动停止/超时/切后台时撤销假死探测，避免随后误判重建
+        btnSpeak.removeCallbacks(ttsAliveWatch)
+        ttsWatchText = null
+        ttsWatchId = null
+        // 方案 C：停掉还在进行的合成/倍速播放并清理临时 wav（普通引擎路径下为空操作）
+        stopSynthPlayback()
+        // 朗读结束（读完 / 手动停止 / 出错 / 超时兜底 / 切后台）统一在这里解除冻结，
+        // 把朗读期间暂存的定位结果一次性补刷到界面
+        if (wasSpeaking) flushPendingLocation()
+    }
+
+    // ======================= 方案 C：合成 wav + MediaPlayer 倍速播放 =======================
+
+    private fun fmtRate(r: Float): String = String.format(Locale.US, "%.2f", r)
+
+    /** TTS 引擎错误回调（在引擎线程）：区分方案 C 的合成任务与普通直接朗读 */
+    private fun handleTtsError(utteranceId: String?, errorCode: Int) {
+        ttsCallbackSeen = true
+        val job = synthJob
+        if (utteranceId != null && job != null && job.utteranceId == utteranceId) {
+            runOnUiThread { onSynthFailed(job) }
+            return
+        }
+        if (utteranceId != null && utteranceId.startsWith(synthPrefix)) {
+            return
+        }
+        runOnUiThread {
+            if (utteranceId == "tts_preview") previewSpeaking = false else resetSpeakButton()
+        }
+    }
+
+    /** 开始一次合成（主线程）：先合成 wav，合成完成回调里再交给 MediaPlayer 按倍率播放 */
+    private fun startSynthPlayback(text: String, logicalId: String, preview: Boolean) {
+        val engine = tts
+        if (engine == null) {
+            if (preview) previewSpeaking = false else if (isSpeaking) resetSpeakButton()
+            return
+        }
+        val seq = ++synthSeq
+        val id = synthPrefix + logicalId + "_" + seq
+        val file = File(cacheDir, "tts_synth_$seq.wav")
+        try { if (file.exists()) file.delete() } catch (_: Exception) { }
+        val rate = SettingsStore.getTtsRate(this).coerceIn(0.6f, 1.0f)
+        val job = SynthJob(id, logicalId, text, rate, file, preview)
+        synthJob = job
+        val ret = try {
+            engine.synthesizeToFile(text, Bundle(), file, id)
+        } catch (e: Exception) {
+            TextToSpeech.ERROR
+        }
+        if (ret != TextToSpeech.SUCCESS && synthJob === job) {
+            fallbackDirectSpeak(job)
+        }
+    }
+
+    /** 合成完成（主线程）：用 MediaPlayer 播放临时 wav，并按滑块倍率慢放（保持音高） */
+    private fun startMediaPlayback(job: SynthJob) {
+        if (synthJob !== job) return
+        val stillWanted = if (job.preview) previewSpeaking else isSpeaking
+        if (!stillWanted || !job.file.exists() || job.file.length() <= 0L) {
+            synthJob = null
+            try { job.file.delete() } catch (_: Exception) { }
+            if (job.preview) previewSpeaking = false else if (isSpeaking) resetSpeakButton()
+            return
+        }
+        val player = MediaPlayer()
+        try {
+            player.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            player.setDataSource(job.file.absolutePath)
+            player.setOnCompletionListener { onSynthPlaybackDone(job) }
+            player.setOnErrorListener { _, what, extra ->
+                onSynthPlaybackError(job, what, extra)
+                true
+            }
+            player.prepare()
+            try {
+                player.playbackParams = PlaybackParams().setSpeed(job.rate).setPitch(1.0f)
+            } catch (e: Exception) {
+                // 个别机型不支持低于 0.5 倍：记日志并退回原速播放，至少保证能出声
+                try { player.playbackParams = PlaybackParams().setSpeed(1.0f).setPitch(1.0f) } catch (_: Exception) { }
+            }
+            mediaPlayer = player
+            player.start()
+            // 该系统引擎不回调逐字位置：播放一开始就整段高亮（与之前表现一致）
+            if (!job.preview) applyWholeSpeakHighlight()
+        } catch (e: Exception) {
+            if (mediaPlayer === player) mediaPlayer = null
+            try { player.release() } catch (_: Exception) { }
+            if (job.preview) {
+                if (synthJob === job) synthJob = null
+                previewSpeaking = false
+                try { job.file.delete() } catch (_: Exception) { }
+                try { tts?.stop() } catch (_: Exception) { }
+            } else {
+                fallbackDirectSpeak(job)
             }
         }
     }
 
-    private fun resetSpeakButton() {
-        isSpeaking = false
-        tvSpeak.text = "播放位置"
-        btnSpeak.removeCallbacks(speakTimeout)
+    /** 倍速播放自然结束（主线程，MediaPlayer 回调） */
+    private fun onSynthPlaybackDone(job: SynthJob) {
+        if (synthJob !== job) return
+        releasePlayer()
+        try { job.file.delete() } catch (_: Exception) { }
+        if (job.preview) {
+            synthJob = null
+            previewSpeaking = false
+            return
+        }
+        synthJob = null
+        // 仅自然播完才提示；resetSpeakButton 负责解锁按钮并补刷暂存位置
+        if (isSpeaking) {
+            bigToast("读完了")
+            resetSpeakButton()
+        }
+    }
+
+    /** 倍速播放出错（主线程，MediaPlayer 回调） */
+    private fun onSynthPlaybackError(job: SynthJob, what: Int, extra: Int) {
+        if (synthJob !== job) return
+        releasePlayer()
+        if (job.preview) {
+            synthJob = null
+            previewSpeaking = false
+            try { job.file.delete() } catch (_: Exception) { }
+            try { tts?.stop() } catch (_: Exception) { }
+            return
+        }
+        // 播放失败：清掉任务，退回原生语速直接朗读一次，避免完全没声音
+        fallbackDirectSpeak(job)
+    }
+
+    /** 合成失败（主线程）：这次朗读改回原生语速直接 speak()，保证能出声 */
+    private fun onSynthFailed(job: SynthJob) {
+        if (synthJob !== job) return
+        fallbackDirectSpeak(job)
+    }
+
+    /**
+     * 方案 C 的回退路径：合成/倍速播放弃，直接让引擎按原生语速朗读。
+     * 不调用 setSpeechRate（该引擎只认 1.0 以上，原生 1.0 即其最慢档）。
+     */
+    private fun fallbackDirectSpeak(job: SynthJob) {
+        if (synthJob !== job) return
+        synthJob = null
+        try { job.file.delete() } catch (_: Exception) { }
+        val engine = tts
+        if (engine == null) {
+            if (job.preview) previewSpeaking = false else if (isSpeaking) resetSpeakButton()
+            return
+        }
+        try {
+            engine.setSpeechRate(1.0f)
+            engine.speak(job.text, TextToSpeech.QUEUE_FLUSH, Bundle(), job.logicalId)
+        } catch (e: Exception) {
+            if (job.preview) previewSpeaking = false else if (isSpeaking) resetSpeakButton()
+        }
+    }
+
+    /** 释放当前 MediaPlayer（不动 synthJob / 文件） */
+    private fun releasePlayer() {
+        val p = mediaPlayer
+        mediaPlayer = null
+        if (p != null) {
+            try { p.setOnCompletionListener(null) } catch (_: Exception) { }
+            try { p.setOnErrorListener(null) } catch (_: Exception) { }
+            try { p.stop() } catch (_: Exception) { }
+            try { p.release() } catch (_: Exception) { }
+        }
+    }
+
+    /** 停掉方案 C 的合成/播放并清理临时文件；有活动任务时一并让引擎停止合成 */
+    private fun stopSynthPlayback() {
+        val job = synthJob
+        val hadActive = job != null || mediaPlayer != null
+        synthJob = null
+        releasePlayer()
+        if (job != null) {
+            try { job.file.delete() } catch (_: Exception) { }
+        }
+        if (hadActive) {
+            try { tts?.stop() } catch (_: Exception) { }
+        }
+    }
+
+    /**
+     * 朗读结束后的统一补刷：把朗读期间暂存的坐标、地址、短地址、状态、时间、基站一次写到界面。
+     * 暂存全空（人没动、位置没变）时什么都不做，界面不闪。
+     */
+    private fun flushPendingLocation() {
+        if (isFinishing || isDestroyed) return
+        val lat = pendingLat
+        val lng = pendingLng
+        val address = pendingAddress
+        val short = pendingShort
+        val statusText = pendingStatusText
+        val statusColorRes = pendingStatusColorRes
+        val fixTime = pendingFixTime
+        val source = pendingAddressSource
+        val place = pendingPlaceName
+        val cellDirty = pendingCellDirty
+        // 先清空暂存，避免补刷过程中再次进入或被重复应用
+        pendingLat = Double.NaN
+        pendingLng = Double.NaN
+        pendingAddress = null
+        pendingShort = null
+        pendingStatusText = null
+        pendingStatusColorRes = 0
+        pendingFixTime = 0L
+        pendingAddressSource = ""
+        pendingPlaceName = ""
+        pendingCellDirty = false
+
+        val hasCoord = !lat.isNaN() && !lng.isNaN()
+        if (!hasCoord && address == null && short == null && statusText == null &&
+            fixTime == 0L && source.isEmpty() && place.isEmpty() && !cellDirty
+        ) return
+        if (source.isNotEmpty()) addressSource = source
+        if (fixTime > 0L) lastFixTime = fixTime
+        if (source.isNotEmpty() || fixTime > 0L) updateFixTimeText()
+        if (place.isNotEmpty()) currentPlaceName = place
+        if (hasCoord) applyCoord(lat, lng)
+        if (address != null && ::tvAddress.isInitialized) tvAddress.text = address
+        if (short != null && ::tvSystemShort.isInitialized) tvSystemShort.text = short
+        if (cellDirty) updateCellInfo()
+        if (statusText != null) setStatus(statusText, statusColorRes)
+    }
+
+    /** 朗读期间位置文字/经纬度/短地址落屏入口：朗读中只暂存不写界面，读完统一补刷 */
+    private fun showAddress(text: String) {
+        if (!::tvAddress.isInitialized) return
+        if (isSpeaking) {
+            pendingAddress = text
+            return
+        }
+        tvAddress.text = text
+    }
+
+    /** 短地址落屏入口：朗读期间只暂存 */
+    private fun showShort(text: String) {
+        if (!::tvSystemShort.isInitialized) return
+        if (isSpeaking) {
+            pendingShort = text
+            return
+        }
+        tvSystemShort.text = text
+    }
+
+    /** 假死重建后补播的内容：若朗读期间已补刷位置，按当前屏幕重新取，避免重播旧位置 */
+    private fun speakRetryText(utteranceId: String, fallback: String): String = when (utteranceId) {
+        "address_tts" -> tvAddress.text.toString().trim().let {
+            if (isRealAddress(it)) "您的位置：$it" else fallback
+        }
+        "short_tts" -> tvSystemShort.text.toString().trim().let {
+            if (it.isNotEmpty() && it != "--" && !it.contains("正在获取") && !it.contains("暂无法")) it else fallback
+        }
+        "coord_tts" -> "纬度 ${coordForSpeech(currentLat)}，经度 ${coordForSpeech(currentLng)}"
+        else -> fallback
     }
 
     /**
@@ -332,6 +998,16 @@ class MainActivity : AppCompatActivity() {
             return
         }
         speakText("您的位置：$address", "address_tts")
+    }
+
+    /** 点按第二行短地址：只读这一行文字；没准备好时提示，不朗读占位符。 */
+    private fun speakShortAddress() {
+        val short = tvSystemShort.text.toString().trim()
+        if (short.isEmpty() || short == "--" || short.contains("正在获取") || short.contains("暂无法")) {
+            bigToast("短地址还没准备好，请稍后再试")
+            return
+        }
+        speakText(short, "short_tts")
     }
 
     /** 点按经纬度朗读：只读「纬度/经度 + 数字」，再点一次停止。 */
@@ -368,24 +1044,194 @@ class MainActivity : AppCompatActivity() {
     private fun speakText(text: String, utteranceId: String) {
         val engine = tts
         if (engine == null) {
-            bigToast("语音正在准备，请稍等一下再点")
+            // 引擎没就绪（覆盖安装后首次绑定失败很常见）：先存下这一句，重新初始化，
+            // 成功后自动补播；不再让用户无限看到「正在准备」。
+            pendingSpeak = text to utteranceId
+            bigToast("语音正在准备，准备好后会自动播放")
+            if (!ttsInitInFlight) {
+                ttsInitRetry = 0
+                initTts(force = true)
+            }
             return
         }
         // 不因 ttsReady 标志拦截：TextToSpeech 内部会排队，引擎就绪后自动播放。
         // 即便初始化回调晚到或未到，只要对象存在就交给系统处理，避免用户一直被提示挡住。
         if (isSpeaking) {
-            engine.stop()
+            stopSynthPlayback()
+            try { engine.stop() } catch (_: Exception) { }
             resetSpeakButton()
             return
         }
+        // 语速弹窗试听还在响：先停掉，避免两路声音叠在一起
+        if (previewSpeaking) {
+            previewSpeaking = false
+            stopSynthPlayback()
+            try { engine.stop() } catch (_: Exception) { }
+        }
         isSpeaking = true
         tvSpeak.text = "停止播放"
-        // 兜底：朗读一般不超过 30 秒，若 40 秒内仍没收到 onDone/onError，
-        // 强制复位按钮，避免个别引擎不回调导致永久卡在「停止播放」。
+        beginSpeakHighlight(text, utteranceId)
+        // 假死探测：2.5 秒内引擎一个回调都没给，判定底层已断开，重建引擎补播
+        ttsCallbackSeen = false
+        ttsWatchText = text
+        ttsWatchId = utteranceId
+        btnSpeak.removeCallbacks(ttsAliveWatch)
+        btnSpeak.postDelayed(ttsAliveWatch, 2_500L)
+        // 兜底：朗读一般不超过 30 秒；慢速 0.6 倍下长地址可能超过 40 秒，这里放到 90 秒。
+        // 若 90 秒内仍没收到结束/出错回调，强制复位按钮，避免永久卡在「停止播放」。
         btnSpeak.removeCallbacks(speakTimeout)
-        btnSpeak.postDelayed(speakTimeout, 40_000L)
+        btnSpeak.postDelayed(speakTimeout, 90_000L)
+        val rate = SettingsStore.getTtsRate(this)
+        if (isXiaomiTtsEngine(ttsEnginePackage) && rate < 0.999f) {
+            // 方案 C：小爱/系统语音引擎不认 1.0 以下语速，0.6～0.9 合成 wav 后按滑块倍率慢放；
+            // 1.0 恢复旧版直读：不合成、不写 wav、不经过 MediaPlayer
+            startSynthPlayback(text, utteranceId, preview = false)
+            return
+        }
         val params = Bundle()
+        // 语速：滑块 0.6～1.0 倍（默认 1.0 正常），1.0 与其他标准引擎直接交给 setSpeechRate
+        applySpeechRate(engine, rate, utteranceId)
         engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+    }
+
+    /**
+     * 是否小米/澎湃默认的小爱语音引擎（系统语音引擎）：它的 setSpeechRate 不认标准 0.5～2.0，
+     * 小于 1 的倍率会被悄悄钳到 1.0，有效区间只有 1.0～5.0 且只快不慢，因此改走方案 C。
+     */
+    private fun isXiaomiTtsEngine(pkg: String): Boolean {
+        val p = pkg.lowercase(Locale.US)
+        return p == "com.xiaomi.mibrain.speech" || p.contains("mibrain") || p.startsWith("com.xiaomi.")
+    }
+
+    /**
+     * 传给 setSpeechRate 的倍率：仅其他标准引擎走这里，直接使用滑块倍率（0.6～1.0）。
+     * 小米/系统语音引擎已改走方案 C（合成 wav + MediaPlayer 倍速），不再调用本函数。
+     */
+    private fun effectiveSpeechRate(sliderRate: Float): Float = sliderRate.coerceIn(0.6f, 1.0f)
+
+    /** 统一设置语速：按引擎换算后交给 setSpeechRate */
+    private fun applySpeechRate(engine: TextToSpeech, sliderRate: Float, tag: String): Int {
+        val actual = effectiveSpeechRate(sliderRate)
+        return try {
+            engine.setSpeechRate(actual)
+        } catch (e: Exception) {
+            TextToSpeech.ERROR
+        }
+    }
+
+    /** 开始一次朗读的高亮跟踪：清掉上次残留，按朗读内容确定要高亮的文字 */
+    private fun beginSpeakHighlight(text: String, utteranceId: String) {
+        clearSpeakHighlight()
+        hlPlan = when (utteranceId) {
+            "address_tts" -> SpeakHlPlan(
+                tvAddress, tvAddress.text.toString(), utteranceId, "您的位置：".length
+            )
+            "short_tts" -> SpeakHlPlan(
+                tvSystemShort, tvSystemShort.text.toString(), utteranceId, 0
+            )
+            "coord_tts" -> SpeakHlPlan(
+                listOf(tvLat, tvLng),
+                listOf(tvLat.text.toString(), tvLng.text.toString()),
+                utteranceId,
+                0,
+                // 朗读文本「纬度 xx，经度 yy」里，前半段（含逗号）对应纬度行
+                "纬度 ".length + coordForSpeech(currentLat).length + 1
+            )
+            else -> null
+        }
+        hlActive = -1
+        hlGotRange = false
+    }
+
+    /** 引擎 onStart 后 450ms 仍没收到逐字位置回调，就整段高亮兜底（个别引擎不支持 onRangeStart） */
+    private fun scheduleHlFallback(utteranceId: String) {
+        val plan = hlPlan ?: return
+        if (plan.utteranceId != utteranceId) return
+        hlFallback?.let { tvAddress.removeCallbacks(it) }
+        val r = Runnable {
+            hlFallback = null
+            if (isSpeaking && hlPlan?.utteranceId == utteranceId && !hlGotRange) applyWholeSpeakHighlight()
+        }
+        hlFallback = r
+        tvAddress.postDelayed(r, 450L)
+    }
+
+    /** 兜底：整段文字同时变色 + 淡黄底（没有逐字回调时用） */
+    private fun applyWholeSpeakHighlight() {
+        val plan = hlPlan ?: return
+        for (i in plan.views.indices) {
+            val v = plan.views[i]
+            val plain = plan.plains[i]
+            if (plain.isEmpty() || v.text.toString() != plain) continue
+            val sp = SpannableString(plain)
+            sp.setSpan(ForegroundColorSpan(hlTextColor), 0, plain.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            sp.setSpan(BackgroundColorSpan(hlBgColor), 0, plain.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            v.text = sp
+        }
+    }
+
+    /**
+     * 按朗读位置刷新高亮：
+     * - 地址 / 短地址：把 start 换算成 view 里的字符位置，再查 layout 得到所在行，只给这一行上色；
+     * - 经纬度：start 落在前半段就高亮纬度行，落在后半段就高亮经度行。
+     * start 是引擎报告的「当前读到的字」在本次朗读文本里的下标。
+     */
+    private fun applySpeakRange(start: Int) {
+        val plan = hlPlan ?: return
+        if (plan.coordSplit >= 0) {
+            val idx = if (start < plan.coordSplit) 0 else 1
+            if (idx == hlActive) return
+            hlActive = idx
+            for (i in plan.views.indices) {
+                val v = plan.views[i]
+                val plain = plan.plains[i]
+                // 期间定位刷新换了文字：不回写、不覆盖新文字
+                if (v.text.toString() != plain) continue
+                if (i == idx && plain.isNotEmpty()) {
+                    val sp = SpannableString(plain)
+                    sp.setSpan(ForegroundColorSpan(hlTextColor), 0, plain.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    sp.setSpan(BackgroundColorSpan(hlBgColor), 0, plain.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    v.text = sp
+                } else {
+                    v.text = plain
+                }
+            }
+            return
+        }
+        val v = plan.views[0]
+        val plain = plan.plains[0]
+        if (plain.isEmpty() || v.text.toString() != plain) return
+        val layout = v.layout ?: return
+        val pos = (start - plan.prefixLen).coerceIn(0, plain.length - 1)
+        val line = layout.getLineForOffset(pos)
+        if (line == hlActive) return
+        hlActive = line
+        val ls = layout.getLineStart(line)
+        var le = layout.getLineEnd(line)
+        // 行尾若含换行符就去掉，避免底色染到下一行行首
+        if (le > ls && plain[le - 1] == '\n') le--
+        if (le <= ls) return
+        val sp = SpannableString(plain)
+        sp.setSpan(ForegroundColorSpan(hlTextColor), ls, le, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        sp.setSpan(BackgroundColorSpan(hlBgColor), ls, le, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        v.text = sp
+    }
+
+    /** 清除朗读高亮并恢复纯文本；若期间定位刷新已经换了文字，则跳过不回写旧内容 */
+    private fun clearSpeakHighlight() {
+        hlFallback?.let { tvAddress.removeCallbacks(it) }
+        hlFallback = null
+        val plan = hlPlan
+        if (plan != null) {
+            for (i in plan.views.indices) {
+                val v = plan.views[i]
+                val plain = plan.plains[i]
+                if (v.text.toString() == plain && v.text is Spanned) v.text = plain
+            }
+        }
+        hlPlan = null
+        hlActive = -1
+        hlGotRange = false
     }
 
     /** 长按地址：直接打开高德地图 App 主图，由高德自己定位；未安装时回退网页版。 */
@@ -410,7 +1256,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val (gcjLat, gcjLng) = GeoUtils.wgs84ToGcj02(currentLat, currentLng)
-        val pos = String.format(Locale.CHINA, "%.6f,%.6f", gcjLng, gcjLat)
+        val pos = "${GeoUtils.coord10(gcjLng)},${GeoUtils.coord10(gcjLat)}"
         val link = "https://uri.amap.com/marker?position=$pos&src=wozaina&coordinate=gaode&callnative=1"
         try {
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link)))
@@ -419,11 +1265,51 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * 用给定的 WGS-84 坐标打开高德地图指定点（长按「坐标搜索」用）。
+     * 与 openInGaode 不同：这里要跳到具体坐标，不是让高德自己定位。
+     * 高德只认 GCJ-02，先转换；坐标顺序 App 内 lat/lon 分开、网页 position=经度,纬度。
+     */
+    private fun openCoordInGaode(wgsLat: Double, wgsLng: Double) {
+        val (gcjLat, gcjLng) = GeoUtils.wgs84ToGcj02(wgsLat, wgsLng)
+        val latS = GeoUtils.coord10(gcjLat)
+        val lngS = GeoUtils.coord10(gcjLng)
+        val appIntent = Intent(Intent.ACTION_VIEW,
+            Uri.parse("androidamap://viewMap?sourceApplication=wozaina&lat=$latS&lon=$lngS&dev=0")).apply {
+            setPackage("com.autonavi.minimap")
+            addCategory(Intent.CATEGORY_DEFAULT)
+        }
+        val installed = packageManager.queryIntentActivities(appIntent, 0).isNotEmpty()
+        if (installed) {
+            try {
+                startActivity(appIntent)
+                return
+            } catch (_: Exception) {
+                // 落空则继续走网页兜底
+            }
+        }
+        val link = "https://uri.amap.com/marker?position=$lngS,$latS&src=wozaina&coordinate=gaode&callnative=1"
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link)))
+        } catch (_: Exception) {
+            bigToast("请先安装高德地图")
+        }
+    }
+
     private fun requestLocation() {
+        // 朗读中主动点「重新定位」：用户主动操作优先，先停读并解除冻结（暂存结果会先补刷一次），再走正常定位
+        if (isSpeaking) {
+            try { tts?.stop() } catch (_: Exception) { }
+            resetSpeakButton()
+        }
         if (!hasLocPermission()) {
             requestLocPermissionOrGuide()
             return
         }
+
+        // 搜星面板的「首次定位用时」从本次请求开始计；缓存位置不算真实定位
+        locationStartMs = System.currentTimeMillis()
+        firstFixElapsedMs = -1L
 
         // 读取双卡运营商/基站需要 READ_PHONE_STATE：单独申请，即便用户拒绝也不影响定位主流程。
         // 只有毫秒级的运营商识别会用到，不读取短信、通讯录、通话记录等任何内容。
@@ -437,12 +1323,17 @@ class MainActivity : AppCompatActivity() {
         }
 
         hasRealFix = false          // 重新开始计时，超时提示才能再次生效
+        // 手动点「重新定位」/回到前台：清掉去重门槛，保证这次拿到的坐标与地址一定刷新一次，
+        // 否则站在原地不动时会被 10 米/3 秒的判定挡住，看着像点了没反应。
+        lastGeoAt = 0L
         setStatus("正在定位…请稍等几秒")
         updateCellInfo()
         // 先注销再注册：只有重新注册，系统才会立刻重新定位并回调一次当前位置；
         // 否则监听已在运行，只能干等「间隔 5 秒且移动 5 米」的下一次变化（室内不动就永远等不到）
         stopSystemLocation()
         startSystemLocation()
+        // ②③ 的 2 秒快刷跟着一起恢复（首次进入、点「重新定位」、从设置返回都会走到这里）
+        startFastLocation()
     }
 
     /** 精确定位与粗略定位都拿到才算有权限（与原有判断保持一致） */
@@ -450,6 +1341,34 @@ class MainActivity : AppCompatActivity() {
         val fine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
         val coarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION)
         return fine == PackageManager.PERMISSION_GRANTED && coarse == PackageManager.PERMISSION_GRANTED
+    }
+
+    /**
+     * 进「卫星信息」页：独立的 Activity，本页不关闭、留在栈底。
+     * 没定位权限就先申请，别让用户进到一个全是 -- 的页面。
+     */
+    private fun openSatellite() {
+        if (!hasLocPermission()) {
+            bigToast("请先允许定位权限，才能查看卫星")
+            requestLocPermissionOrGuide()
+            return
+        }
+        try {
+            startActivity(Intent(this, SatelliteActivity::class.java))
+        } catch (e: Exception) {
+            bigToast("打不开卫星信息页")
+            AppLogger.log("NAV", "打开卫星信息页失败：${e.message}")
+        }
+    }
+
+    /** 进「基站信息」页：独立 Activity，本页不关闭、留在栈底 */
+    private fun openCellInfo() {
+        try {
+            startActivity(Intent(this, CellInfoActivity::class.java))
+        } catch (e: Exception) {
+            bigToast("打不开基站信息页")
+            AppLogger.log("NAV", "打开基站信息页失败：${e.message}")
+        }
     }
 
     /**
@@ -469,7 +1388,6 @@ class MainActivity : AppCompatActivity() {
         if (canAskAgain) {
             SettingsStore.setAskedLocPermission(this, true)
             setStatus("请在弹窗中选择“允许”，才能显示位置")
-            AppLogger.log("PERM", "申请定位权限（已申请过=$asked）")
             ActivityCompat.requestPermissions(
                 this,
                 arrayOf(
@@ -504,11 +1422,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 长按标题的设置菜单：地图对比 / 常用位置 / 短信默认号码。
+     * 长按标题的设置菜单：地图对比 / 常用位置 / 短信默认号码 / 朗读语速。
      * 备份、导出日志不是老人用的功能，移到「地图 Key 与定位设置」弹窗底部的小灰字里。
      */
     private fun showSettingsMenu() {
-        val items = arrayOf("地图对比", "常用位置", "短信默认号码")
+        val items = arrayOf("地图对比", "常用位置", "短信默认号码", "朗读语速", "邮箱设置")
         val dp = resources.displayMetrics.density
 
         // 隐藏入口：长按弹窗标题「设置」打开地图 Key 设置。
@@ -524,7 +1442,6 @@ class MainActivity : AppCompatActivity() {
             setPadding((24f * dp).toInt(), (14f * dp).toInt(), (24f * dp).toInt(), (10f * dp).toInt())
             isLongClickable = true
             setOnLongClickListener {
-                AppLogger.log("KEY", "长按设置标题 → 打开地图Key设置")
                 showMapKeySetting()
                 true
             }
@@ -538,6 +1455,35 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, (4 * dp).toInt(), 0, (4 * dp).toInt())
         }
         items.forEachIndexed { i, label ->
+            if (i == 3) {
+                // 第 4 项带右侧当前档位（正常 / 慢速 0.x 倍），整行可点，点开语速滑块
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    )
+                    gravity = android.view.Gravity.CENTER_VERTICAL
+                    setPadding((24 * dp).toInt(), (16 * dp).toInt(), (24 * dp).toInt(), (16 * dp).toInt())
+                    setOnClickListener {
+                        dialog.dismiss()
+                        showTtsSpeedSetting()
+                    }
+                }
+                row.addView(TextView(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    text = label
+                    textSize = 22f
+                    setTextColor(0xFF212121.toInt())
+                })
+                row.addView(TextView(this).apply {
+                    text = ttsRateText(SettingsStore.getTtsRatePercent(this@MainActivity))
+                    textSize = 18f
+                    setTextColor(0xFF888888.toInt())
+                })
+                list.addView(row)
+                return@forEachIndexed
+            }
             list.addView(TextView(this).apply {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
@@ -553,6 +1499,7 @@ class MainActivity : AppCompatActivity() {
                         0 -> showThreeGeocode()
                         1 -> showPlacesManager()
                         2 -> showSmsNumberSetting()
+                        4 -> showEmailSetting()
                     }
                 }
             })
@@ -563,6 +1510,707 @@ class MainActivity : AppCompatActivity() {
             .setView(android.widget.ScrollView(this).apply { addView(list) })
             .setNegativeButton(bigSpan("取消", 22), null)
             .create()
+        dialog.show()
+    }
+
+    /** 语速档位文字：1.0 显示「正常」，其余显示「慢速 0.x 倍」 */
+    private fun ttsRateText(pct: Int): String =
+        if (pct >= 100) "正常" else "慢速 " + String.format(Locale.US, "%.1f", pct / 100f) + " 倍"
+
+    /**
+     * 朗读语速设置：0.6～1.0 倍滑块（步进 0.1，共 5 档）。
+     * 拖动即保存生效；「试听」按当前倍率读示例句；「完成」关闭弹窗。
+     */
+    private fun showTtsSpeedSetting() {
+        val dp = resources.displayMetrics.density
+        val curPct = SettingsStore.getTtsRatePercent(this)
+        val curIdx = ((curPct / 10) - 6).coerceIn(0, 4)
+        lateinit var dialog: androidx.appcompat.app.AlertDialog
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, (4 * dp).toInt(), 0, (4 * dp).toInt())
+        }
+
+        val numView = TextView(this).apply {
+            text = String.format(Locale.US, "%.1f", curPct / 100f) + " 倍"
+            textSize = 42f
+            setTextColor(0xFFA62020.toInt())
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = android.view.Gravity.CENTER
+        }
+        val lvlView = TextView(this).apply {
+            textSize = 15f
+            setTextColor(0xFF666666.toInt())
+            gravity = android.view.Gravity.CENTER
+            setPadding(0, (2 * dp).toInt(), 0, 0)
+        }
+        val readout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = android.view.Gravity.CENTER_HORIZONTAL
+            setPadding(0, (6 * dp).toInt(), 0, 0)
+            addView(numView)
+            addView(lvlView)
+        }
+
+        val steps = intArrayOf(60, 70, 80, 90, 100)
+        val scaleViews = ArrayList<TextView>(5)
+        val scale = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (2 * dp).toInt() }
+        }
+        for (pct in steps) {
+            val tv = TextView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                text = String.format(Locale.US, "%.1f", pct / 100f)
+                textSize = 11f
+                gravity = android.view.Gravity.CENTER
+            }
+            scaleViews.add(tv)
+            scale.addView(tv)
+        }
+
+        val seek = SeekBar(this).apply {
+            max = 4
+            progress = curIdx
+            progressDrawable = ContextCompat.getDrawable(this@MainActivity, R.drawable.tts_seek_track)
+            thumb = ContextCompat.getDrawable(this@MainActivity, R.drawable.tts_seek_thumb)
+            splitTrack = false
+            setPadding((12 * dp).toInt(), 0, (12 * dp).toInt(), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (34 * dp).toInt()
+            ).apply { topMargin = (12 * dp).toInt() }
+        }
+
+        fun refresh(pct: Int, idx: Int) {
+            numView.text = String.format(Locale.US, "%.1f", pct / 100f) + " 倍"
+            lvlView.text = if (pct >= 100) "正常语速（默认）" else "慢速"
+            scaleViews.forEachIndexed { i, tv ->
+                val on = i == idx
+                tv.setTextColor(if (on) 0xFFA62020.toInt() else 0xFF999999.toInt())
+                tv.setTypeface(null, if (on) Typeface.BOLD else Typeface.NORMAL)
+            }
+        }
+        refresh(curPct, curIdx)
+
+        seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                val pct = 60 + progress * 10
+                refresh(pct, progress)
+                if (fromUser) SettingsStore.setTtsRatePercent(this@MainActivity, pct)
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
+
+        root.addView(readout)
+        root.addView(seek)
+        root.addView(scale)
+
+        val tryBtn = TextView(this).apply {
+            text = "试听"
+            textSize = 19f
+            setTextColor(android.graphics.Color.WHITE)
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = android.view.Gravity.CENTER
+            background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_tts_try)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (50 * dp).toInt()
+            ).apply {
+                topMargin = (16 * dp).toInt()
+                marginStart = (20 * dp).toInt()
+                marginEnd = (20 * dp).toInt()
+            }
+            setOnClickListener { speakTtsPreviewCurrentAddress() }
+        }
+        root.addView(tryBtn)
+
+        val doneBtn = TextView(this).apply {
+            text = "完成"
+            textSize = 22f
+            setTextColor(0xFFA62020.toInt())
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = android.view.Gravity.CENTER
+            setPadding(0, (12 * dp).toInt(), 0, (14 * dp).toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            setOnClickListener { dialog.dismiss() }
+        }
+        root.addView(doneBtn)
+
+        dialog = androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle(bigBoldSpan("朗读语速", 26))
+            .setView(android.widget.ScrollView(this).apply { addView(root) })
+            .create()
+        dialog.setOnDismissListener {
+            if (previewSpeaking) {
+                previewSpeaking = false
+                stopSynthPlayback()
+                try { tts?.stop() } catch (_: Exception) { }
+            }
+        }
+        dialog.show()
+    }
+
+    /** 语速弹窗试听：读首页当前的长地址；地址还没准备好则提示，不读占位符 */
+    private fun speakTtsPreviewCurrentAddress() {
+        // 首页正在朗读时先停掉并解除冻结，让界面补刷到最新地址后再取
+        if (isSpeaking) {
+            stopSynthPlayback()
+            try { tts?.stop() } catch (_: Exception) { }
+            resetSpeakButton()
+        }
+        val address = if (::tvAddress.isInitialized) tvAddress.text.toString().trim() else ""
+        if (address.isEmpty() || address == "获取中…" || address.contains("正在获取") ||
+            address.contains("暂无法") || address.contains("失败") || address.contains("不可用") ||
+            address == noServiceText) {
+            bigToast("详细地址还没准备好，请稍后再试")
+            return
+        }
+        speakTtsPreview(address)
+    }
+
+    /** 语速弹窗试听：用当前倍率读指定文字（当前长地址）；首页正在朗读则先停止并复位，避免状态错乱 */
+    private fun speakTtsPreview(text: String) {
+        val engine = tts
+        if (engine == null) {
+            initTts()
+            return
+        }
+        if (isSpeaking) {
+            stopSynthPlayback()
+            try { engine.stop() } catch (_: Exception) { }
+            resetSpeakButton()
+        }
+        // 上一次试听还在合成或播放：先停掉再重新开始
+        previewSpeaking = false
+        stopSynthPlayback()
+        try { engine.stop() } catch (_: Exception) { }
+        previewSpeaking = true
+        val rate = SettingsStore.getTtsRate(this)
+        if (isXiaomiTtsEngine(ttsEnginePackage) && rate < 0.999f) {
+            // 方案 C：小爱/系统语音引擎不认 1.0 以下语速，0.6～0.9 合成 wav 后按滑块倍率慢放；
+            // 1.0 恢复旧版直读：不合成、不写 wav、不经过 MediaPlayer
+            startSynthPlayback(text, "tts_preview", preview = true)
+            return
+        }
+        applySpeechRate(engine, rate, "tts_preview")
+        engine.speak(text, TextToSpeech.QUEUE_FLUSH, Bundle(), "tts_preview")
+    }
+
+    /** 简易邮箱格式校验：有本地部分、@、域名且带点 */
+    private fun isValidEmail(s: String): Boolean =
+        Regex("^[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.[A-Za-z]{2,}$").matches(s.trim())
+
+    /**
+     * 邮箱设置：发件邮箱（前缀 + 域名下拉）、登录密码（授权码）、发件邮箱别名、发件人昵称、
+     * 收件人邮箱（可添加/删除多行）、邮件主题；选「其他邮箱」时多出服务器信息（主机、端口、
+     * 开启 SSL、开启 StartTLS）。「保存」只存在本机；「测试」按当前填写真实发一封测试邮件。
+     */
+    private fun showEmailSetting() {
+        val dp = resources.displayMetrics.density
+        fun dpv(v: Int) = (v * dp).toInt()
+        fun rounded(fill: Int, stroke: Int, strokeDp: Float, radiusDp: Float) =
+            android.graphics.drawable.GradientDrawable().apply {
+                setColor(fill)
+                setStroke(dpv(strokeDp.toInt()).coerceAtLeast(1), stroke)
+                cornerRadius = radiusDp * dp
+            }
+
+        val pad = dpv(20)
+        var selectedDomain = SettingsStore.getEmailDomain(this).let {
+            if (it == EmailSender.OTHER || it in EmailSender.DOMAINS) it else EmailSender.DOMAINS[0]
+        }
+        var isOther = selectedDomain == EmailSender.OTHER
+
+        fun fieldLabel(text: String, topDp: Int = 10) = TextView(this).apply {
+            this.text = text
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(0xFF212121.toInt())
+            setPadding(0, dpv(topDp), 0, dpv(2))
+        }
+
+        // 「分享位置时发送邮件」开关：开启后首页点分享位置，在原有分享弹窗之外静默发一封位置邮件
+        val swSendOnShare = SwitchCompat(this).apply {
+            text = "分享位置时发送邮件"
+            textSize = 16f
+            setTextColor(0xFF212121.toInt())
+            isChecked = SettingsStore.getEmailSendOnShare(this@MainActivity)
+            setPadding(0, dpv(4), 0, dpv(4))
+        }
+        // 「APP首次启动时发送邮件」开关：开启后每次启动 APP，首次定位且地址解析成功后后台静默发一封位置邮件
+        val swAutoShareOnLaunch = SwitchCompat(this).apply {
+            text = "APP首次启动时发送邮件"
+            textSize = 16f
+            setTextColor(0xFF212121.toInt())
+            isChecked = SettingsStore.getEmailAutoShareOnLaunch(this@MainActivity)
+            setPadding(0, dpv(4), 0, dpv(4))
+        }
+
+        // 发件邮箱：前缀输入框 + 右侧域名选择器
+        val etFrom = EditText(this).apply {
+            textSize = 16f
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+            setSingleLine()
+            setText(SettingsStore.getEmailPrefix(this@MainActivity))
+            setSelection(text.length)
+            hint = bigSpan(if (isOther) "填写完整地址" else "填写 @ 前面", 14)
+        }
+        val tvDomain = TextView(this).apply {
+            textSize = 16f
+            setTextColor(0xFF212121.toInt())
+            text = if (isOther) "其他邮箱" else selectedDomain
+            background = rounded(0xFFFAFAFA.toInt(), 0xFFC9CED6.toInt(), 1f, 6f)
+            setPadding(dpv(10), dpv(5), dpv(10), dpv(5))
+        }
+        val fromRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+        }
+        fromRow.addView(etFrom, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        fromRow.addView(tvDomain, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { marginStart = dpv(8) })
+
+        val etPwd = EditText(this).apply {
+            textSize = 16f
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setSingleLine()
+            setText(SettingsStore.getEmailPassword(this@MainActivity))
+            setSelection(text.length)
+            hint = bigSpan("填写登录密码 或 授权码", 14)
+        }
+        // 密码框右侧眼睛：参考 SmsForwarder（XUI MaterialEditText）
+        // 不改变 inputType，只切换 TransformationMethod；聚焦且有内容时才显示图标
+        val pwdHiddenMethod = PasswordTransformationMethod.getInstance()
+        var pwdVisible = false
+        etPwd.setTransformationMethod(pwdHiddenMethod)
+        val ivPwdEye = android.widget.ImageView(this@MainActivity).apply {
+            setImageResource(R.drawable.ic_eye_off)
+            setPadding(dpv(8), dpv(8), dpv(4), dpv(8))
+            contentDescription = "显示密码"
+            visibility = View.GONE
+            setOnClickListener {
+                pwdVisible = !pwdVisible
+                val start = etPwd.selectionStart.coerceIn(0, etPwd.text.length)
+                val end = etPwd.selectionEnd.coerceIn(0, etPwd.text.length)
+                etPwd.transformationMethod = if (pwdVisible) null else pwdHiddenMethod
+                etPwd.setSelection(start, end)
+                setImageResource(if (pwdVisible) R.drawable.ic_eye_on else R.drawable.ic_eye_off)
+                contentDescription = if (pwdVisible) "隐藏密码" else "显示密码"
+            }
+        }
+        fun updatePwdEyeVisibility() {
+            ivPwdEye.visibility = if (etPwd.hasFocus() && etPwd.text.isNotEmpty()) View.VISIBLE else View.GONE
+        }
+        etPwd.setOnFocusChangeListener { _, _ -> updatePwdEyeVisibility() }
+        etPwd.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) {
+                if (s.isNullOrEmpty()) {
+                    // 清空后复位为密文，与 SmsForwarder 一致
+                    pwdVisible = false
+                    etPwd.transformationMethod = pwdHiddenMethod
+                    ivPwdEye.setImageResource(R.drawable.ic_eye_off)
+                    ivPwdEye.contentDescription = "显示密码"
+                }
+                updatePwdEyeVisibility()
+            }
+        })
+        val pwdRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+        }
+        pwdRow.addView(etPwd, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        pwdRow.addView(ivPwdEye, LinearLayout.LayoutParams(dpv(40), dpv(40)))
+        val etNick = EditText(this).apply {
+            textSize = 16f
+            inputType = InputType.TYPE_CLASS_TEXT
+            setSingleLine()
+            setText(SettingsStore.getEmailNickname(this@MainActivity))
+            setSelection(text.length)
+        }
+
+        // 服务器信息（仅「其他邮箱」显示）
+        val etHost = EditText(this).apply {
+            textSize = 16f
+            inputType = InputType.TYPE_CLASS_TEXT
+            setSingleLine()
+            setText(SettingsStore.getEmailHost(this@MainActivity))
+            setSelection(text.length)
+            hint = bigSpan("主机", 14)
+        }
+        val etPort = EditText(this).apply {
+            textSize = 16f
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setSingleLine()
+            setText(SettingsStore.getEmailPortText(this@MainActivity))
+            setSelection(text.length)
+            hint = bigSpan("端口", 14)
+        }
+        val swSsl = SwitchCompat(this).apply {
+            text = "开启 SSL"
+            textSize = 15f
+            setTextColor(0xFF212121.toInt())
+            isChecked = SettingsStore.getEmailSsl(this@MainActivity)
+        }
+        val swStartTls = SwitchCompat(this).apply {
+            text = "开启 StartTLS"
+            textSize = 15f
+            setTextColor(0xFF212121.toInt())
+            isChecked = SettingsStore.getEmailStartTls(this@MainActivity)
+        }
+        // SSL 与 StartTLS 互斥：打开一个会自动关掉另一个
+        swSsl.setOnCheckedChangeListener { _, checked ->
+            if (checked && swStartTls.isChecked) swStartTls.isChecked = false
+        }
+        swStartTls.setOnCheckedChangeListener { _, checked ->
+            if (checked && swSsl.isChecked) swSsl.isChecked = false
+        }
+        val serverBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (isOther) View.VISIBLE else View.GONE
+            addView(fieldLabel("服务器信息", 12))
+            val hostRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+            }
+            hostRow.addView(etHost, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            hostRow.addView(etPort, LinearLayout.LayoutParams(dpv(92), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dpv(12)
+            })
+            addView(hostRow)
+            val switchRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                setPadding(0, dpv(8), 0, 0)
+            }
+            switchRow.addView(swSsl)
+            switchRow.addView(swStartTls, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dpv(20) })
+            addView(switchRow)
+        }
+
+        // 域名下拉：预设域名 + 其他邮箱
+        val domainOptions = EmailSender.DOMAINS + "其他邮箱"
+        tvDomain.setOnClickListener {
+            androidx.appcompat.app.AlertDialog.Builder(this)
+                .setTitle("发件邮箱域名")
+                .setItems(domainOptions.toTypedArray()) { d, which ->
+                    d.dismiss()
+                    if (which < EmailSender.DOMAINS.size) {
+                        selectedDomain = EmailSender.DOMAINS[which]
+                        isOther = false
+                        tvDomain.text = selectedDomain
+                        etFrom.hint = bigSpan("填写 @ 前面", 14)
+                        serverBox.visibility = View.GONE
+                    } else {
+                        selectedDomain = EmailSender.OTHER
+                        isOther = true
+                        tvDomain.text = "其他邮箱"
+                        etFrom.hint = bigSpan("填写完整地址", 14)
+                        serverBox.visibility = View.VISIBLE
+                    }
+                }
+                .show()
+        }
+
+        // 收件人：每位收件人两行 —— 邮箱地址行（右侧红色 ✕ 删除）+ 下方自己的「收件人昵称」输入行；
+        // 只剩一位时清空内容不清行，昵称行跟着一起清空
+        val recipientRows = ArrayList<EditText>()
+        val recipientNickRows = ArrayList<EditText>()
+        val tosBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fun addRecipientRow(initial: String = "", initialNick: String = ""): EditText {
+            val et = EditText(this).apply {
+                textSize = 16f
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+                setSingleLine()
+                setText(initial)
+                setSelection(length())
+                hint = bigSpan("收件人邮箱地址", 14)
+            }
+            val etToNick = EditText(this).apply {
+                textSize = 15f
+                inputType = InputType.TYPE_CLASS_TEXT
+                setSingleLine()
+                setText(initialNick)
+                setSelection(length())
+                hint = bigSpan("收件人昵称", 14)
+            }
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+            }
+            val del = TextView(this).apply {
+                text = "✕"
+                textSize = 20f
+                setTextColor(0xFFE5484D.toInt())
+                setPadding(dpv(8), dpv(4), dpv(4), dpv(4))
+                setOnClickListener {
+                    if (recipientRows.size > 1) {
+                        tosBox.removeView(row)
+                        tosBox.removeView(etToNick)
+                        recipientRows.remove(et)
+                        recipientNickRows.remove(etToNick)
+                    } else {
+                        et.setText("")
+                        etToNick.setText("")
+                    }
+                }
+            }
+            row.addView(et, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            row.addView(del, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ))
+            tosBox.addView(row)
+            tosBox.addView(etToNick)
+            recipientRows.add(et)
+            recipientNickRows.add(etToNick)
+            return et
+        }
+        val savedTos = SettingsStore.getEmailRecipients(this)
+        val savedToNicks = SettingsStore.getEmailRecipientNicknames(this)
+        if (savedTos.isEmpty()) addRecipientRow("") else savedTos.forEachIndexed { i, t ->
+            addRecipientRow(t, savedToNicks.getOrElse(i) { "" })
+        }
+
+        val tvAddTo = TextView(this).apply {
+            text = "＋ 添加收件人"
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(0xFF1E88E5.toInt())
+            background = rounded(0xFFF2F8FF.toInt(), 0xFFBCD8F5.toInt(), 1f, 16f)
+            setPadding(dpv(12), dpv(4), dpv(12), dpv(4))
+            setOnClickListener { addRecipientRow("").requestFocus() }
+        }
+        val toHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+        }
+        toHeader.addView(fieldLabel("收件人邮箱"), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        toHeader.addView(tvAddTo)
+
+        val etSubject = EditText(this).apply {
+            textSize = 16f
+            inputType = InputType.TYPE_CLASS_TEXT
+            setSingleLine()
+            setText(SettingsStore.getEmailSubject(this@MainActivity))
+            setSelection(text.length)
+        }
+
+        // 底部按钮：取消 / 测试 / 保存
+        val tvCancel = TextView(this).apply {
+            text = "取消"
+            textSize = 18f
+            setTextColor(0xFF1E88E5.toInt())
+            setPadding(dpv(8), dpv(6), dpv(8), dpv(6))
+        }
+        val tvTest = TextView(this).apply {
+            text = "测试"
+            textSize = 17f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(0xFF1E88E5.toInt())
+            background = rounded(0xFFFFFFFF.toInt(), 0xFF1E88E5.toInt(), 1f, 20f)
+            setPadding(dpv(16), dpv(5), dpv(16), dpv(5))
+        }
+        val tvSave = TextView(this).apply {
+            text = "保存"
+            textSize = 18f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(0xFF1E88E5.toInt())
+            setPadding(dpv(8), dpv(6), dpv(8), dpv(6))
+        }
+        val buttonRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.END or android.view.Gravity.CENTER_VERTICAL
+            setPadding(0, dpv(12), 0, dpv(2))
+        }
+        buttonRow.addView(tvCancel)
+        buttonRow.addView(tvTest, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { marginStart = dpv(10) })
+        buttonRow.addView(tvSave, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { marginStart = dpv(10) })
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, dpv(6), pad, dpv(10))
+            addView(TextView(this@MainActivity).apply {
+                text = "邮箱设置"
+                textSize = 22f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(0xFF212121.toInt())
+                gravity = android.view.Gravity.CENTER
+                setPadding(0, 0, 0, dpv(6))
+            })
+            addView(swSendOnShare)
+            addView(swAutoShareOnLaunch)
+            addView(fieldLabel("发件邮箱", 4))
+            addView(fromRow)
+            addView(fieldLabel("登录密码"))
+            addView(pwdRow)
+            addView(fieldLabel("发件人昵称"))
+            addView(etNick)
+            addView(serverBox)
+            addView(toHeader)
+            addView(tosBox)
+            addView(fieldLabel("邮件主题"))
+            addView(etSubject)
+            addView(buttonRow)
+        }
+
+        val dialog = androidx.appcompat.app.AlertDialog.Builder(this)
+            .setView(android.widget.ScrollView(this).apply { addView(box) })
+            .create()
+        tvCancel.setOnClickListener { dialog.dismiss() }
+
+        // 校验并生成配置；失败时标红对应输入框并返回 null
+        fun buildConfig(): EmailSender.Config? {
+            etFrom.error = null; etPwd.error = null
+            etHost.error = null; etPort.error = null
+            recipientRows.forEach { it.error = null }
+
+            val fromText = etFrom.text.toString().trim()
+            val email: String
+            val server: EmailSender.Server
+            if (isOther) {
+                if (!isValidEmail(fromText)) {
+                    etFrom.error = "请填写完整的发件邮箱地址"
+                    return null
+                }
+                email = fromText
+                val host = etHost.text.toString().trim()
+                if (host.isEmpty()) {
+                    etHost.error = "请填写主机"
+                    return null
+                }
+                val port = etPort.text.toString().trim().toIntOrNull()
+                if (port == null || port !in 1..65535) {
+                    etPort.error = "端口请填 1~65535"
+                    return null
+                }
+                server = EmailSender.Server(host, port, swSsl.isChecked, swStartTls.isChecked)
+            } else {
+                if (fromText.isEmpty() || fromText.contains('@')) {
+                    etFrom.error = "请填写 @ 前面的内容"
+                    return null
+                }
+                email = fromText + selectedDomain
+                if (!isValidEmail(email)) {
+                    etFrom.error = "发件邮箱格式不正确"
+                    return null
+                }
+                val preset = EmailSender.presetServer(selectedDomain)
+                if (preset == null) {
+                    etFrom.error = "该域名不支持，请选择其他邮箱手动填写服务器"
+                    return null
+                }
+                server = preset
+            }
+            val pwd = etPwd.text.toString().trim()
+            if (pwd.isEmpty()) {
+                etPwd.error = "请填写登录密码 或 授权码"
+                return null
+            }
+            val tos = ArrayList<String>()
+            val toNicks = ArrayList<String>()
+            for ((i, et) in recipientRows.withIndex()) {
+                val s = et.text.toString().trim()
+                if (s.isEmpty()) continue
+                if (!isValidEmail(s)) {
+                    et.error = "邮箱格式不正确"
+                    return null
+                }
+                tos.add(s)
+                toNicks.add(recipientNickRows[i].text.toString().trim())
+            }
+            if (tos.isEmpty()) {
+                recipientRows.firstOrNull()?.error = "请至少填写一个收件人邮箱"
+                return null
+            }
+            return EmailSender.Config(
+                email = email,
+                password = pwd,
+                nickname = etNick.text.toString().trim(),
+                server = server,
+                recipients = tos,
+                subject = etSubject.text.toString().trim(),
+                recipientNicknames = toNicks
+            )
+        }
+
+        fun persist(cfg: EmailSender.Config) {
+            SettingsStore.setEmailDomain(this, selectedDomain)
+            SettingsStore.setEmailPrefix(this, etFrom.text.toString().trim())
+            SettingsStore.setEmailPassword(this, cfg.password)
+            SettingsStore.setEmailNickname(this, cfg.nickname)
+            SettingsStore.setEmailSubject(this, cfg.subject)
+            SettingsStore.setEmailRecipients(this, cfg.recipients)
+            SettingsStore.setEmailRecipientNicknames(this, cfg.recipientNicknames)
+            SettingsStore.setEmailHost(this, etHost.text.toString().trim())
+            SettingsStore.setEmailPortText(this, etPort.text.toString().trim())
+            SettingsStore.setEmailSsl(this, swSsl.isChecked)
+            SettingsStore.setEmailStartTls(this, swStartTls.isChecked)
+            SettingsStore.setEmailSendOnShare(this, swSendOnShare.isChecked)
+            SettingsStore.setEmailAutoShareOnLaunch(this, swAutoShareOnLaunch.isChecked)
+        }
+
+        var sending = false
+        tvSave.setOnClickListener {
+            if (sending) return@setOnClickListener
+            val cfg = buildConfig() ?: return@setOnClickListener
+            persist(cfg)
+            Toast.makeText(this, "已保存", Toast.LENGTH_SHORT).show()
+            dialog.dismiss()
+        }
+        tvTest.setOnClickListener {
+            if (sending) return@setOnClickListener
+            if (!hasFix) {
+                bigToast("还没有定位成功，请稍后再试")
+                return@setOnClickListener
+            }
+            val cfg = buildConfig() ?: return@setOnClickListener
+            persist(cfg)
+            // 测试邮件正文与「分享位置 → 发微信」一致（locationText 默认带地标 name），末尾直接追加「测试」区分
+            val body = locationText(true) + "测试"
+            sending = true
+            tvTest.isEnabled = false
+            tvTest.text = "正在发送…"
+            Thread {
+                val err = try {
+                    EmailSender.send(cfg, body)
+                    null
+                } catch (e: Exception) {
+                    e.message ?: "未知错误"
+                }
+                runOnUiThread {
+                    sending = false
+                    tvTest.isEnabled = true
+                    tvTest.text = "测试"
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    val b = androidx.appcompat.app.AlertDialog.Builder(this)
+                    if (err == null) {
+                        b.setTitle("测试成功")
+                            .setMessage("测试邮件已发送，请到收件箱查看。")
+                    } else {
+                        b.setTitle("测试失败")
+                            .setMessage(err)
+                    }
+                    b.setPositiveButton(bigSpan("知道了", 18), null).show()
+                }
+            }.start()
+        }
         dialog.show()
     }
 
@@ -743,7 +2391,6 @@ class MainActivity : AppCompatActivity() {
         }
         val panel = negative?.parent as? android.view.ViewGroup
         if (negative == null || panel == null) {
-            AppLogger.log("BACKUP", "取不到按钮栏，备份/导出日志入口未显示")
             return
         }
         val dp = resources.displayMetrics.density
@@ -760,11 +2407,9 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = android.view.Gravity.CENTER_VERTICAL
             addView(link("备份") {
-                AppLogger.log("BACKUP", "从「地图Key与定位设置」按钮栏打开备份")
                 showBackupMenu()
             })
             addView(link("导出日志") {
-                AppLogger.log("EXPORT", "从「地图Key与定位设置」按钮栏打开日志")
                 showLogExport()
             })
         }
@@ -824,12 +2469,10 @@ class MainActivity : AppCompatActivity() {
                     if (!tencentResult.ok) allOk = false
                 }
                 if (allOk) {
-                    AppLogger.log("KEY", "地图Key校验通过并保存 高德=${Mask.key(amap)} 腾讯=${Mask.key(tencent)}")
                     doSaveKeys(amap, tencent)
                     Toast.makeText(this, "校验通过，已保存并重新定位", Toast.LENGTH_SHORT).show()
                 } else {
                     // 有 Key 不可用：把每家结果列出来提示，由用户决定是否仍保存
-                    AppLogger.log("KEY", "地图Key校验未通过 高德=${amapResult?.message ?: "空"} 腾讯=${tencentResult?.message ?: "空"}")
                     androidx.appcompat.app.AlertDialog.Builder(this)
                         .setTitle("Key 校验结果")
                         .setMessage(lines.joinToString("\n") + "\n\n校验不通过将无法使用该家的地址解析，是否仍要保存？")
@@ -848,17 +2491,28 @@ class MainActivity : AppCompatActivity() {
     private fun doSaveKeys(amap: String, tencent: String) {
         SettingsStore.setAmapKey(this, amap)
         SettingsStore.setTencentKey(this, tencent)
-        AppLogger.log("KEY", "地图Key已更新 高德=${Mask.key(amap)} 腾讯=${Mask.key(tencent)}")
         // 用新 Key 重新取地址：重置解析坐标记录，重新走一次定位
         lastGeoAt = 0L
         requestLocation()
     }
 
-    /** 运行日志：不显示全文，只保留「清空」与「导出到下载目录」两个操作 */
+    /** 运行日志：不显示全文，只保留「清空」与「导出到下载目录」两个操作，左下角带测试开关 */
+    @SuppressLint("InflateParams")
     private fun showLogExport() {
+        val view = layoutInflater.inflate(R.layout.view_net_only_switch, null)
+        val sw = view.findViewById<SwitchCompat>(R.id.swNetOnly)
+        sw.isChecked = netOnlyTest
+        sw.setOnCheckedChangeListener { _, checked ->
+            netOnlyTest = checked
+            AppLogger.log("LOC", "测试开关：仅用网络定位 " + if (checked) "已打开" else "已关闭")
+            // 立刻按新的 provider 重新注册监听，不用等下一次刷新
+            requestLocation()
+        }
+
         androidx.appcompat.app.AlertDialog.Builder(this)
             .setTitle("运行日志")
             .setMessage("日志已自动记录在本机，导出为 txt 后可在「下载」目录查看。")
+            .setView(view)
             .setPositiveButton("导出到下载目录") { _, _ -> exportLogToDownloads() }
             .setNegativeButton("清空") { _, _ -> AppLogger.clear() }
             .show()
@@ -916,23 +2570,21 @@ class MainActivity : AppCompatActivity() {
         val fileName = "我在哪-运行日志-$stamp.txt"
         try {
             if (!saveToDownloads(fileName, "text/plain", content, 200)) return
-            AppLogger.log("EXPORT", "日志已导出到 下载/$fileName")
             Toast.makeText(this, "日志已导出到「下载/$fileName」", Toast.LENGTH_LONG).show()
         } catch (e: Exception) {
-            AppLogger.log("EXPORT", "导出失败：${e.message}")
             Toast.makeText(this, "导出失败：${e.message}", Toast.LENGTH_LONG).show()
         }
     }
 
     /**
-     * 备份：导出/导入地图 Key、联系人、常用位置（导航地址）。
+     * 备份：导出/导入地图 Key、联系人、常用位置（导航地址）、邮箱设置。
      * 这项不是给老人用的功能，全部用正常字号，不做老人大字适配。
      */
     private fun showBackupMenu() {
         androidx.appcompat.app.AlertDialog.Builder(this)
             .setTitle("备份")
             .setMessage(
-                "备份内容：地图 Key、联系人姓名和号码、常用位置（导航地址）。\n\n" +
+                "备份内容：地图 Key、联系人姓名和号码、常用位置（导航地址）、邮箱设置。\n\n" +
                     "导出：存成一个备份文件到「下载」目录，换手机时可以拷过去。\n" +
                     "导入：从备份文件恢复，会覆盖当前已填的内容。"
             )
@@ -942,6 +2594,16 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    /** 邮箱设置里是否填过内容（不含两个发送开关），用于导出前的空内容检查与「备份已导出」提示 */
+    private fun hasEmailSetting(): Boolean =
+        SettingsStore.getEmailPrefix(this).isNotEmpty() ||
+            SettingsStore.getEmailPassword(this).isNotEmpty() ||
+            SettingsStore.getEmailNickname(this).isNotEmpty() ||
+            SettingsStore.getEmailSubject(this).isNotEmpty() ||
+            SettingsStore.getEmailRecipients(this).isNotEmpty() ||
+            SettingsStore.getEmailHost(this).isNotEmpty() ||
+            SettingsStore.getEmailPortText(this).isNotEmpty()
+
     /** 导出备份到「下载」目录；Android 9 及以下缺存储权限时先申请，回调里重试 */
     private fun exportBackup() {
         val amap = SettingsStore.getAmapKey(this)
@@ -949,8 +2611,9 @@ class MainActivity : AppCompatActivity() {
         val name = SettingsStore.getSmsName(this)
         val number = SettingsStore.getSmsTo(this)
         val places = PlacesStore.all(this).filterNotNull()
+        val hasEmail = hasEmailSetting()
         if (amap.isEmpty() && tencent.isEmpty() && name.isEmpty() &&
-            number.isEmpty() && places.isEmpty()
+            number.isEmpty() && places.isEmpty() && !hasEmail
         ) {
             Toast.makeText(this, "现在什么都还没填，没有可备份的内容", Toast.LENGTH_LONG).show()
             return
@@ -960,22 +2623,15 @@ class MainActivity : AppCompatActivity() {
         try {
             val json = Backup.buildJson(this)
             if (!saveToDownloads(fileName, "application/json", json, 201)) return
-            AppLogger.log(
-                "BACKUP",
-                "备份已导出 高德=${Mask.key(amap)} 腾讯=${Mask.key(tencent)} " +
-                    "姓名=${Mask.name(name)} 号码=${Mask.phone(number)} 位置=${places.size}个"
-            )
             androidx.appcompat.app.AlertDialog.Builder(this)
                 .setTitle("备份已导出")
                 .setMessage(
                     "文件在「下载」目录，名字是：\n$fileName\n\n" +
-                        "包含 ${places.size} 个常用位置。\n" +
                         "换手机时把这个文件拷到新手机上，用「导入备份」恢复即可。"
                 )
                 .setPositiveButton("知道了", null)
                 .show()
         } catch (e: Exception) {
-            AppLogger.log("BACKUP", "备份导出失败：${e.message}")
             Toast.makeText(this, "导出失败：${e.message}", Toast.LENGTH_LONG).show()
         }
     }
@@ -1003,7 +2659,6 @@ class MainActivity : AppCompatActivity() {
         val text = try {
             contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
         } catch (e: Exception) {
-            AppLogger.log("BACKUP", "读取备份文件失败：${e.message}")
             Toast.makeText(this, "读取备份文件失败：${e.message}", Toast.LENGTH_LONG).show()
             return
         }
@@ -1014,7 +2669,6 @@ class MainActivity : AppCompatActivity() {
         val data = try {
             Backup.parse(text)
         } catch (e: Exception) {
-            AppLogger.log("BACKUP", "备份文件不合法：${e.message}")
             Toast.makeText(this, "导入失败：${e.message}", Toast.LENGTH_LONG).show()
             return
         }
@@ -1036,6 +2690,34 @@ class MainActivity : AppCompatActivity() {
                 "${p.slot}. ${p.name}$poi"
             }
         }
+        val emailBlock = if (data.email == null) {
+            "邮箱设置：无"
+        } else {
+            val e = data.email
+            val fromFull = if (e.domain == EmailSender.OTHER) e.from else e.from + e.domain
+            val sb = StringBuilder()
+            sb.append("邮箱设置：\n")
+            sb.append("发件邮箱：").append(fromFull.ifEmpty { "空" }).append("\n")
+            sb.append("登录密码：").append(if (e.password.isEmpty()) "空" else "已填").append("\n")
+            sb.append("发件人昵称：").append(e.nickname.ifEmpty { "空" }).append("\n")
+            if (e.recipients.isEmpty()) {
+                sb.append("收件人：空\n")
+            } else {
+                sb.append("收件人：\n")
+                e.recipients.forEachIndexed { i, addr ->
+                    val nick = e.nicknames.getOrElse(i) { "" }
+                    sb.append("  ").append(if (nick.isEmpty()) addr else "$nick <$addr>").append("\n")
+                }
+            }
+            sb.append("邮件主题：").append(e.subject.ifEmpty { "空（默认：我在哪APP）" })
+            if (e.domain == EmailSender.OTHER) {
+                sb.append("\n其他邮箱服务器：")
+                    .append(e.host.ifEmpty { "空" }).append(":").append(e.port.ifEmpty { "空" })
+                    .append("  SSL ").append(if (e.ssl) "开" else "关")
+                    .append("  StartTLS ").append(if (e.startTls) "开" else "关")
+            }
+            sb.toString()
+        }
         androidx.appcompat.app.AlertDialog.Builder(this)
             .setTitle("确认导入")
             .setMessage(
@@ -1044,6 +2726,7 @@ class MainActivity : AppCompatActivity() {
                     "腾讯 Key：$tencentText\n" +
                     "联系人：$contactText\n" +
                     "常用位置：$placesText\n\n" +
+                    emailBlock + "\n\n" +
                     "导入后会覆盖现在填的内容。"
             )
             .setPositiveButton("导入") { _, _ -> applyBackup(data) }
@@ -1054,12 +2737,6 @@ class MainActivity : AppCompatActivity() {
     /** 写入备份内容：Key 变了就重新取地址，立刻能看到效果 */
     private fun applyBackup(data: Backup.Data) {
         Backup.apply(this, data)
-        AppLogger.log(
-            "BACKUP",
-            "备份已导入 高德=${Mask.key(data.amapKey)} 腾讯=${Mask.key(data.tencentKey)} " +
-                "姓名=${Mask.name(data.smsName)} 号码=${Mask.phone(data.smsNumber)} " +
-                "位置=${data.places.size}个"
-        )
         Toast.makeText(
             this,
             "备份已导入，常用位置 ${data.places.size} 个，正在重新定位…",
@@ -1194,7 +2871,7 @@ class MainActivity : AppCompatActivity() {
         var mapName = place?.poiName.orEmpty()
         fun refreshCoord() {
             tvCoord.text = if (lat != 0.0 && lng != 0.0)
-                "坐标：${String.format(Locale.CHINA, "%.5f", lat)}, ${String.format(Locale.CHINA, "%.5f", lng)}"
+                "坐标：${formatCoord(lat)}, ${formatCoord(lng)}"
             else "坐标：未设置"
         }
         refreshCoord()
@@ -1277,7 +2954,18 @@ class MainActivity : AppCompatActivity() {
         // 直接手输经纬度：只有坐标、不知道地址名时用（比如别人发来的一串坐标）。
         // 坐标设好后再反查一次地图名称，自动填进「名称」，省得老人自己想名字。
         val etCoord = view.findViewById<android.widget.EditText>(R.id.etCoord)
-        view.findViewById<android.view.View>(R.id.btnFromCoord).setOnClickListener {
+        val btnFromCoord = view.findViewById<android.view.View>(R.id.btnFromCoord)
+        // 长按坐标搜索：直接拿输入框里的经纬度打开高德指定点，不设定、不保存、不反查
+        btnFromCoord.setOnLongClickListener {
+            val parsed = parseCoordInput(etCoord.text.toString())
+            if (parsed == null) {
+                bigToast("请按「纬度, 经度」写，例如 39.90800, 116.39700")
+            } else {
+                openCoordInGaode(parsed.first, parsed.second)
+            }
+            true // 吃掉长按，避免同时触发普通「坐标搜索」点击
+        }
+        btnFromCoord.setOnClickListener {
             val parsed = parseCoordInput(etCoord.text.toString())
             if (parsed == null) {
                 bigToast("请按「纬度, 经度」写，例如 39.90800, 116.39700")
@@ -1331,12 +3019,23 @@ class MainActivity : AppCompatActivity() {
                 val city = parsedCity?.city
                     ?: if (fixOk) ReverseGeocoder.cityName(this, cLat, cLng) else ""
                 val strict = parsedCity != null
-                val pois = ReverseGeocoder.searchPoi(this, searchKw, city, strict)
+                val outcome = ReverseGeocoder.searchPoi(this, searchKw, city, strict)
+                val pois = outcome.list
                 runOnUiThread {
                     if (pois.isEmpty()) {
+                        // 空列表的原因不一样，提示要分开：没填 Key 时改写法、查网络都是白费劲
                         bigToast(
-                            if (strict) "在$city 没搜到「$searchKw」，请确认城市是否写对"
-                            else "没搜到地点，请换个写法或检查网络"
+                            when (outcome.fail) {
+                                ReverseGeocoder.PoiFail.NO_KEY ->
+                                    "还没填地图 Key，地址搜索用不了\n可改用坐标搜索，或到设置里填写 Key"
+                                ReverseGeocoder.PoiFail.BAD_KEY ->
+                                    "地图 Key 无效或已过期，请到设置里检查"
+                                ReverseGeocoder.PoiFail.NETWORK ->
+                                    "网络不通，地址搜索要联网，请检查网络"
+                                else ->
+                                    if (strict) "在$city 没搜到「$searchKw」，请确认城市是否写对"
+                                    else "没搜到「$searchKw」\n可在前面加上城市再试，如「杭州市 $searchKw」"
+                            }
                         )
                         return@runOnUiThread
                     }
@@ -1402,11 +3101,12 @@ class MainActivity : AppCompatActivity() {
      * 解析手输的经纬度。整串必须正好是「纬度, 经度」两个数，
      * 分隔符支持中英文逗号、分号、斜杠、顿号、空格；
      * 有人习惯写成「经度, 纬度」，第一个数超过 ±90 时自动调换回来。
-     * 数量不对、越界、或正好落在 (0,0) 都返回 null（(0,0) 是空值哨兵，存进去会被当成未设置）。
+     * 小数部分允许 1~10 位；数量不对、越界、或正好落在 (0,0) 都返回 null
+     * （(0,0) 是空值哨兵，存进去会被当成未设置）。
      */
     private fun parseCoordInput(raw: String): Pair<Double, Double>? {
         val pattern = Regex(
-            """^\s*(-?\d{1,3}(?:\.\d{1,8})?)\s*[,，;；/|、\s]\s*(-?\d{1,3}(?:\.\d{1,8})?)\s*[,，;；/|、\s]*$"""
+            """^\s*(-?\d{1,3}(?:\.\d{1,10})?)\s*[,，;；/|、\s]\s*(-?\d{1,3}(?:\.\d{1,10})?)\s*[,，;；/|、\s]*$"""
         )
         val m = pattern.find(raw) ?: return null
         var a = m.groupValues[1].toDoubleOrNull() ?: return null
@@ -1420,6 +3120,17 @@ class MainActivity : AppCompatActivity() {
         if (a == 0.0 || b == 0.0) return null
         return a to b
     }
+
+    /**
+     * 坐标显示：按实际数值输出、去掉末尾多余的 0，最多保留 10 位小数。
+     * 输入几位就显示几位（整数则不带小数点），不再写死 %.5f 把精度截掉。
+     * BigDecimal.valueOf 走 Double.toString 的最短表示，不会带出二进制浮点尾数。
+     */
+    private fun formatCoord(v: Double): String =
+        java.math.BigDecimal.valueOf(v)
+            .setScale(10, java.math.RoundingMode.HALF_UP)
+            .stripTrailingZeros()
+            .toPlainString()
 
     /** 分享弹窗里点「导航到常用位置」：只列出已设置的槽位，点名称直接步行导航 */
     private fun showNavigatePicker() {
@@ -1458,7 +3169,7 @@ class MainActivity : AppCompatActivity() {
             amapIcon?.let { item.findViewById<android.widget.ImageView>(R.id.navItemIcon).setImageDrawable(it) }
             item.setOnClickListener {
                 dialog.dismiss()
-                navigateTo(entry.second!!)
+                showTravelModePicker(entry.second!!)
             }
             container.addView(item)
         }
@@ -1466,26 +3177,82 @@ class MainActivity : AppCompatActivity() {
         dialog.show()
     }
 
-    /** 直接调起高德地图 App 步行导航到目标；起点为当前位置。只调 App，不打开网页。 */
-    private fun navigateTo(place: PlacesStore.Place) {
+    /** 选完常用位置后，再选步行 / 骑行，然后调高德导航 */
+    private fun showTravelModePicker(place: PlacesStore.Place) {
+        if (isFinishing || isDestroyed) return
+        val view = layoutInflater.inflate(R.layout.dialog_navigate_picker, null)
+        // 复用列表弹窗布局，改成方式选择：标题、副标题、两个大按钮、取消
+        view.findViewById<android.widget.TextView>(R.id.navTitle)?.text = "怎么去？"
+        view.findViewById<android.widget.TextView>(R.id.navHint)?.text =
+            "要去：${place.name.ifBlank { place.poiName.ifBlank { "目的地" } }}"
+        val container = view.findViewById<android.widget.LinearLayout>(R.id.navPlacesContainer)
+        container.removeAllViews()
+        // 方式按钮：蓝底 + 图标与文字整体居中（图标无底板）
+        val modes = listOf(
+            Triple("走路", R.drawable.ic_walk, 2),
+            Triple("骑车", R.drawable.ic_bike, 3),
+            Triple("公交", R.drawable.ic_bus, 1)
+        )
+        val dialog = androidx.appcompat.app.AlertDialog.Builder(this)
+            .setView(view)
+            .create()
+        fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+        modes.forEach { (label, iconRes, tCode) ->
+            val btn = android.widget.LinearLayout(this).apply {
+                orientation = android.widget.LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER
+                background = androidx.core.content.ContextCompat.getDrawable(this@MainActivity, R.drawable.btn_blue)
+                layoutParams = android.widget.LinearLayout.LayoutParams(
+                    android.widget.LinearLayout.LayoutParams.MATCH_PARENT, dp(76)
+                ).apply { bottomMargin = dp(14) }
+                setOnClickListener {
+                    dialog.dismiss()
+                    navigateTo(place, tCode)
+                }
+            }
+            val icon = android.widget.ImageView(this).apply {
+                setImageResource(iconRes)
+                scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+                layoutParams = android.widget.LinearLayout.LayoutParams(dp(56), dp(56)).apply { rightMargin = dp(16) }
+            }
+            val labelView = android.widget.TextView(this).apply {
+                text = label
+                textSize = 30f
+                isAllCaps = false
+                setTextColor(0xFFFFFFFF.toInt())
+                layoutParams = android.widget.LinearLayout.LayoutParams(
+                    android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                    android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            }
+            btn.addView(icon)
+            btn.addView(labelView)
+            container.addView(btn)
+        }
+        view.findViewById<android.view.View>(R.id.btnCancelNav).setOnClickListener { dialog.dismiss() }
+        dialog.show()
+    }
+
+    /** 直接调起高德地图 App 导航到目标；起点为当前位置。travelT：1=公交 2=步行 3=骑行。只调 App，不打开网页。 */
+    private fun navigateTo(place: PlacesStore.Place, travelT: Int = 2) {
         if (!hasFix) {
             bigToast("还没有定位到位置，请稍等")
             return
         }
-        // 高德 App 内部 URI：坐标用已加密的 GCJ-02（dev=0），t=2 表示步行
+        // 高德 App 内部 URI：坐标用已加密的 GCJ-02（dev=0）；t=1 公交，t=2 步行，t=3 骑行（普通自行车）
         val (fromLat, fromLng) = GeoUtils.wgs84ToGcj02(currentLat, currentLng)
         val (toLat, toLng) = GeoUtils.wgs84ToGcj02(place.lat, place.lng)
         // 目的地名用 POI 的地图实际名称；用当前位置设定或旧数据时给通用名称
         val toName = android.net.Uri.encode(place.poiName.ifBlank { "目的地" })
         val url = "amapuri://route/plan/?" +
                 "sourceApplication=wozaina" +
-                "&slat=${String.format(Locale.CHINA, "%.6f", fromLat)}" +
-                "&slon=${String.format(Locale.CHINA, "%.6f", fromLng)}" +
+                "&slat=${GeoUtils.coord10(fromLat)}" +
+                "&slon=${GeoUtils.coord10(fromLng)}" +
                 "&sname=${android.net.Uri.encode("当前位置")}" +
-                "&dlat=${String.format(Locale.CHINA, "%.6f", toLat)}" +
-                "&dlon=${String.format(Locale.CHINA, "%.6f", toLng)}" +
+                "&dlat=${GeoUtils.coord10(toLat)}" +
+                "&dlon=${GeoUtils.coord10(toLng)}" +
                 "&dname=$toName" +
-                "&dev=0&t=2"
+                "&dev=0&t=$travelT"
         try {
             val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
                 setPackage("com.autonavi.minimap")
@@ -1577,15 +3344,38 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("MissingPermission")
     private fun startSystemLocation() {
         try {
-            val providers = listOf(
+            val enabledProviders = listOf(
                 LocationManager.GPS_PROVIDER,       // 卫星定位：户外最准
                 LocationManager.NETWORK_PROVIDER    // 基站 / WiFi 定位：室内可用
             ).filter { locationManager.isProviderEnabled(it) }
 
+            // 测试开关打开时只用网络定位：不请求 GPS，用来验证「只有基站/Wi-Fi」时的表现。
+            // 开关只存在内存里，退出 App 自然恢复，不会留在手机设置里。
+            val providers = if (netOnlyTest) {
+                enabledProviders.filter { it == LocationManager.NETWORK_PROVIDER }
+            } else {
+                enabledProviders
+            }
+
             if (providers.isEmpty()) {
-                setStatus("请打开手机“位置信息”开关")
-                bigToast("请到设置里打开“位置信息”")
+                if (netOnlyTest && enabledProviders.isNotEmpty()) {
+                    // 开了测试开关但网络定位不可用：说清原因，别让老人以为是开关没开
+                    setStatus("仅用网络定位（测试）已打开，但网络定位不可用")
+                    if (::tvAddress.isInitialized) tvAddress.text = "网络定位不可用"
+                    bigToast("网络定位不可用，请关掉“仅用网络定位（测试）”")
+                    return
+                }
+                setStatus("请打开手机设置“定位服务”开关")
+                // 地址栏不能一直挂着「获取中…」，否则看着像还在等结果；
+                // 直接给结论，和上面那行状态说的是同一件事
+                if (::tvAddress.isInitialized) tvAddress.text = noServiceText
+                bigToast("请到设置里打开“定位服务”开关")
                 return
+            }
+
+            // 刚从设置里把开关打开又返回：地址栏恢复成「获取中…」，等定位结果来覆盖
+            if (::tvAddress.isInitialized && tvAddress.text.toString() == noServiceText) {
+                tvAddress.text = "获取中…"
             }
 
             tvStatus.removeCallbacks(noFixChecker)
@@ -1609,7 +3399,7 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
                 isListening = true
-                AppLogger.log("LOC", "注册定位监听 间隔=${if (manualLocMode) "手动" else "${intervalMs / 1000}秒"} 距离=${minDistance}米 超时=${timeoutMs / 1000}秒 providers=${providers}")
+                AppLogger.log("LOC", "注册定位监听 间隔=${if (manualLocMode) "手动" else "${intervalMs / 1000}秒"} 距离=${minDistance}米 超时=${timeoutMs / 1000}秒 providers=${providers}${if (netOnlyTest) "（测试：仅网络）" else ""}")
             }
             // 还没有任何位置时，先用系统缓存的最近位置占位，界面立刻有内容。
             // 注意这个缓存由系统定位服务维护，任何 App 定位都会更新它，并不属于本 App 的数据，
@@ -1623,7 +3413,13 @@ class MainActivity : AppCompatActivity() {
                     if (known.time < freshEnough) continue
                     if (best == null || known.time > best!!.time) best = known
                 }
-                best?.let { showLocation(it.latitude, it.longitude, fromCache = true) }
+                best?.let {
+                    lastAccuracy = if (it.hasAccuracy()) it.accuracy else -1f
+                    lastAltitude = if (it.hasAltitude()) it.altitude else Double.NaN
+                    lastSpeed = if (it.hasSpeed()) it.speed else Float.NaN
+                    lastProvider = it.provider ?: ""
+                    showLocation(it.latitude, it.longitude, fromCache = true)
+                }
             }
         } catch (e: SecurityException) {
             setStatus("未获得定位权限，请点击“重新定位”再试")
@@ -1742,15 +3538,89 @@ class MainActivity : AppCompatActivity() {
         true    // 判断不出来就当有网，宁可多等一会也不误报
     }
 
+    /** 定位中的点数循环：让老人一眼看出 App 还在干活，不是卡住。
+     *  文字始终以「正在定位」开头，保证 12 秒超时诊断与网络角标判断不受影响。 */
+    private var locDots = 0
+    private val locProgressTick = object : Runnable {
+        override fun run() {
+            if (!::tvStatus.isInitialized) return
+            // 朗读期间状态文字冻结：点数动画原地暂停，读完自动接上
+            if (isSpeaking) {
+                tvStatus.postDelayed(this, 500L)
+                return
+            }
+            // 状态已被别处改掉（如「○ 已定位…」）就自动停，不覆盖新文字
+            if (!tvStatus.text.toString().startsWith("正在定位")) return
+            val dots = when (locDots % 4) {
+                0 -> ""
+                1 -> "·"
+                2 -> "··"
+                else -> "···"
+            }
+            tvStatus.text = if (dots.isEmpty()) "正在定位 请稍等几秒" else "正在定位 $dots 请稍等几秒"
+            locDots++
+            tvStatus.postDelayed(this, 500L)
+        }
+    }
+
     /** 统一设置状态文字与颜色，避免各处只改文字漏改颜色 */
     private fun setStatus(text: String, colorRes: Int = R.color.status_normal) {
         if (!::tvStatus.isInitialized) return
+        // 朗读期间状态栏冻结：先暂存，读完补刷，避免读到一半提示变成「正在获取地址…」
+        if (isSpeaking) {
+            pendingStatusText = text
+            pendingStatusColorRes = colorRes
+            return
+        }
+        tvStatus.removeCallbacks(locProgressTick)   // 任何新状态都先停掉点数动画
+        locDots = 0
         tvStatus.text = text
         tvStatus.setTextColor(ContextCompat.getColor(this, colorRes))
+        applyNetBadge(text)
+        if (text == "正在定位…请稍等几秒") {
+            tvStatus.postDelayed(locProgressTick, 500L)
+        }
+    }
+
+    /**
+     * 状态行右侧的网络定位角标。
+     *  - 测试开关打开：琥珀色「（仅网络）测试」，说明现在是被强制只用网络定位；
+     *  - 测试开关关闭、但这次结果来自网络（没搜到卫星）：灰色「（仅网络）」；
+     *  - 卫星参与定位、或还在定位/取地址的中间状态：不显示，避免来回闪。
+     */
+    private fun applyNetBadge(statusText: String) {
+        if (!::tvNetBadge.isInitialized) return
+        // 中间态不给角标：结论还没出来，挂个角标只会看着乱
+        if (statusText.contains("正在定位") || statusText.contains("获取地址")) {
+            tvNetBadge.visibility = View.GONE
+            return
+        }
+        when {
+            // 还没定位成功（报错、权限、等结果）：不挂角标
+            !hasFix -> tvNetBadge.visibility = View.GONE
+            netOnlyTest -> {
+                tvNetBadge.text = "（仅网络）测试"
+                tvNetBadge.setTextColor(0xFF854F0B.toInt())
+                tvNetBadge.setBackgroundResource(R.drawable.bg_net_badge_amber)
+                tvNetBadge.visibility = View.VISIBLE
+            }
+            hasFix && lastProvider == LocationManager.NETWORK_PROVIDER -> {
+                tvNetBadge.text = "（仅网络）"
+                tvNetBadge.setTextColor(0xFF5F5E5A.toInt())
+                tvNetBadge.setBackgroundResource(R.drawable.bg_net_badge_gray)
+                tvNetBadge.visibility = View.VISIBLE
+            }
+            else -> tvNetBadge.visibility = View.GONE
+        }
     }
 
     /** 记录本次真实定位时刻：只更新内存并刷新时间显示，不落盘（重启后不复用旧值） */
     private fun recordFixTime() {
+        if (isSpeaking) {
+            // 朗读期间冻结：先记下最新定位时刻，读完补刷
+            pendingFixTime = System.currentTimeMillis()
+            return
+        }
         lastFixTime = System.currentTimeMillis()
         updateFixTimeText()
     }
@@ -1787,6 +3657,10 @@ class MainActivity : AppCompatActivity() {
     /** 记录地址来源（高德/腾讯/系统）：只更新内存并刷新时间显示，不落盘（重启后不复用旧值） */
     private fun recordAddressSource(source: String) {
         if (source.isEmpty()) return
+        if (isSpeaking) {
+            pendingAddressSource = source
+            return
+        }
         addressSource = source
         updateFixTimeText()
     }
@@ -1797,13 +3671,8 @@ class MainActivity : AppCompatActivity() {
      *                  不能算「定位成功」，否则老人会误以为这就是此刻的位置
      */
     private fun showLocation(lat: Double, lng: Double, fromCache: Boolean = false) {
-        AppLogger.log("LOC", "收到坐标 lat=$lat lng=$lng fromCache=$fromCache online=${isOnline()}")
-        currentLat = lat
-        currentLng = lng
         hasFix = true
 
-        tvLat.text = String.format(Locale.CHINA, "纬度: %.6f", lat)
-        tvLng.text = String.format(Locale.CHINA, "经度: %.6f", lng)
         tvStatus.removeCallbacks(noFixChecker)
 
         if (fromCache && !hasRealFix) {
@@ -1829,14 +3698,35 @@ class MainActivity : AppCompatActivity() {
         // 若本次与上次成功解析的坐标相差不足 10 米且间隔不足 3 秒，就复用上次结果，
         // 不再重复请求高德/腾讯，省额度也省流量。缓存定位(fromCache)同样参与判断。
         if (shouldSkipGeocode(lat, lng)) {
-            AppLogger.log("GEO", "跳过重复解析：距上次不足10米且不到3秒，复用上次地址")
-            if (hasRealFix) setStatus("✔ 定位成功", R.color.status_ok)
+            // 与长地址同源：地址复用上次结果时，经纬度也原地不动，不刷新末位数字。
+            if (hasRealFix) {
+                setStatus("✔ 定位成功", R.color.status_ok)
+                maybeAutoShareOnLaunch()
+            }
         } else {
             lastGeoLat = lat
             lastGeoLng = lng
             lastGeoAt = System.currentTimeMillis()
+            // 经纬度与地址同一次判定一起刷新：分享、朗读读的都是 currentLat/currentLng，
+            // 所以界面显示 = 分享 = 朗读，不会出现两套坐标。
+            applyCoord(lat, lng)
             startGeocode(lat, lng)
         }
+    }
+
+    /** 刷新界面与内部使用的坐标（与详细地址共用同一次去重判定） */
+    private fun applyCoord(lat: Double, lng: Double) {
+        if (isFinishing || isDestroyed) return
+        // 朗读期间经纬度冻结：只记下最新坐标，读完补刷（朗读/高亮/分享读的仍是朗读开始时那份）
+        if (isSpeaking) {
+            pendingLat = lat
+            pendingLng = lng
+            return
+        }
+        currentLat = lat
+        currentLng = lng
+        if (::tvLat.isInitialized) tvLat.text = String.format(Locale.CHINA, "纬度: %.6f", lat)
+        if (::tvLng.isInitialized) tvLng.text = String.format(Locale.CHINA, "经度: %.6f", lng)
     }
 
     /**
@@ -1858,20 +3748,34 @@ class MainActivity : AppCompatActivity() {
      * 顺序：高德 → 腾讯 → 系统 Geocoder → 提示无法获取。
      */
     private fun startGeocode(lat: Double, lng: Double) {
+        // 系统定位短地址（只留路名+门牌）：独立线程并行查，不占高德/腾讯主地址解析的时间。
+        // 每次先把旧值清成 --，再用序号校验，避免上一轮慢查询回填到新坐标上。
+        val shortSeq = ++systemShortSeq
+        showShort("--")
+        shortAddrExecutor.execute {
+            val short = systemGeocodeShort(lat, lng)
+            runOnUiThread {
+                if (shortSeq == systemShortSeq) showShort(short)
+            }
+        }
+
         // 地址栏只显示「本次定位实时解析出来的地址」，不再用任何历史地址兜底：
         // 旧地址对应的坐标可能已经和当前坐标不同，拿它冒充当前位置会误导。
         // 断网时联网解析必然超时（高德、腾讯各等 6 秒），只试系统 Geocoder
         // （部分机型带离线地址库，失败也很快），拿不到就如实显示失败文案。
         if (!isOnline()) {
             val seqNoNet = ++geocodeSeq
-            tvAddress.text = "正在获取地址…"
+            showAddress("正在获取地址…")
             geocodeExecutor.execute {
                 val addr = systemGeocode(lat, lng)
                 runOnUiThread {
                     if (seqNoNet == geocodeSeq) {
-                        tvAddress.text = addr
+                        showAddress(withoutProvince(addr))
                         if (isRealAddress(addr)) recordAddressSource("系统")
-                        if (hasRealFix) setStatus("✔ 定位成功", R.color.status_ok)
+                        if (hasRealFix) {
+                            setStatus("✔ 定位成功", R.color.status_ok)
+                            maybeAutoShareOnLaunch()
+                        }
                     }
                 }
             }
@@ -1879,7 +3783,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val seq = ++geocodeSeq
-        tvAddress.text = "正在获取地址…"
+        showAddress("正在获取地址…")
 
         geocodeExecutor.execute {
             // 地址 + 地标名一次请求拿全（高德 extensions=all，失败再腾讯），
@@ -1895,16 +3799,46 @@ class MainActivity : AppCompatActivity() {
                 // 绝不回退到历史地址。
                 if (seq == geocodeSeq) {
                     if (isRealAddress(addressText)) recordAddressSource(effectiveSource)
-                    tvAddress.text = addressText
+                    showAddress(withoutProvince(addressText))
                     if (!result.placeName.isNullOrEmpty()) {
                         // 地标名只留本次会话，用于当前这一次分享链接的 name；不落盘、重启即弃。
-                        currentPlaceName = result.placeName
+                        // 朗读期间冻结：先暂存，读完补刷
+                        if (isSpeaking) pendingPlaceName = result.placeName else currentPlaceName = result.placeName
                     }
                     // 地址这一环结束了（成功或失败），状态收尾为定位成功
-                    if (hasRealFix) setStatus("✔ 定位成功", R.color.status_ok)
+                    if (hasRealFix) {
+                        setStatus("✔ 定位成功", R.color.status_ok)
+                        maybeAutoShareOnLaunch()
+                    }
                 }
             }
         }
+    }
+
+    /**
+     * 省级行政区全称，按长度倒序匹配，避免「广西壮族自治区」被短名截断。
+     * 只去掉地址开头的省级一段，市、区、街道照常显示；直辖市本来就只有市级，不动。
+     */
+    private val provinceNames = listOf(
+        "新疆维吾尔自治区", "广西壮族自治区", "宁夏回族自治区", "内蒙古自治区",
+        "香港特别行政区", "澳门特别行政区", "西藏自治区",
+        "黑龙江省", "河北省", "山西省", "辽宁省", "吉林省", "江苏省", "浙江省",
+        "安徽省", "福建省", "江西省", "山东省", "河南省", "湖北省", "湖南省",
+        "广东省", "海南省", "四川省", "贵州省", "云南省", "陕西省", "甘肃省",
+        "青海省", "台湾省"
+    ).sortedByDescending { it.length }
+
+    /** 去掉地址开头的省份，只影响屏幕显示；朗读和分享都取 tvAddress，会跟着一起变 */
+    private fun withoutProvince(address: String): String {
+        val t = address.trim()
+        for (p in provinceNames) {
+            if (t.startsWith(p)) {
+                val rest = t.substring(p.length).trimStart(' ', '\u3000')
+                // 只剩省名时不截，免得显示成空
+                if (rest.isNotEmpty()) return rest
+            }
+        }
+        return t
     }
 
     /** 是否真正解析出地址：过滤掉「获取中」「正在获取」「暂无法获取」这类占位与失败文案 */
@@ -1940,17 +3874,61 @@ class MainActivity : AppCompatActivity() {
         "暂无法获取地址（经纬度已显示）"
     }
 
+    /**
+     * 主界面「系统定位」短地址：只留路名 + 门牌，去掉省 / 市 / 区县。
+     * 优先用 Geocoder 的结构化字段拼，不做整串正则硬切；字段缺失时按省市区字段值剥前缀，
+     * 再不行才用保守的前缀正则（最多三段、每段 ≤8 字，以省/市/区/县结尾）。
+     * 对比弹窗仍用 systemGeocode() 的完整地址；这一行不进朗读、分享、复制文本。
+     */
+    private fun systemGeocodeShort(lat: Double, lng: Double): String {
+        return try {
+            val geocoder = Geocoder(this, Locale.CHINA)
+            @Suppress("DEPRECATION")
+            val addr = geocoder.getFromLocation(lat, lng, 1)?.firstOrNull()
+            if (addr == null) {
+                "--"
+            } else {
+                val road = addr.thoroughfare?.trim().orEmpty()
+                val number = addr.subThoroughfare?.trim().orEmpty()
+                val short = (road + number).trim()
+                if (short.isNotEmpty()) {
+                    short
+                } else {
+                    val full = systemGeocode(lat, lng).trim()
+                    var rest = full
+                    listOfNotNull(addr.adminArea, addr.locality, addr.subLocality).forEach { part ->
+                        val p = part.trim()
+                        if (p.isNotEmpty() && rest.startsWith(p)) {
+                            rest = rest.substring(p.length).trimStart(' ', '\u3000')
+                        }
+                    }
+                    if (rest == full || rest.isEmpty()) {
+                        rest = Regex("^(?:[^\\s]{1,8}省)?(?:[^\\s]{1,8}市)?(?:[^\\s]{1,8}[区县])?")
+                            .replace(rest, "").trim()
+                    }
+                    if (rest.isNotEmpty() && isRealAddress(rest)) rest else "--"
+                }
+            }
+        } catch (e: Exception) {
+            "--"
+        }
+    }
+
     /** 读取并显示当前网络信息（运营商 / 制式 / 小区标识） */
     private fun updateCellInfo() {
+        // 朗读期间基站信息也一起冻结：只打标记，读完补读一次
+        if (isSpeaking) {
+            pendingCellDirty = true
+            return
+        }
         val snapshot = CellInfoReader.read(this)
         if (snapshot == null) {
             AppLogger.log("CELL", "读不到基站信息")
-            tvCell.text = "当前未连接 4G / 5G 网络\n暂时读不到基站信息"
+            tvCell.text = "暂时读不到基站信息"
             lastCell = null
             fitCellText()
             return
         }
-        AppLogger.log("CELL", "运营商=${snapshot.operator}${snapshot.rat} 基站=${snapshot.cidWithBreakdown()}")
         lastCell = snapshot
         tvCell.text = buildString {
             append("运营商: ${snapshot.operator}${snapshot.rat}")
@@ -2035,11 +4013,77 @@ class MainActivity : AppCompatActivity() {
      */
     private fun mapLink(includeName: Boolean): String {
         val (gcjLat, gcjLng) = GeoUtils.wgs84ToGcj02(currentLat, currentLng)
-        val pos = String.format(Locale.CHINA, "%.6f,%.6f", gcjLng, gcjLat)
+        val pos = "${GeoUtils.coord10(gcjLng)},${GeoUtils.coord10(gcjLat)}"
         val namePart = if (includeName && currentPlaceName.isNotBlank()) {
             "&name=" + android.net.Uri.encode(currentPlaceName)
         } else ""
         return "https://uri.amap.com/marker?position=$pos$namePart&src=wozaina&coordinate=gaode&callnative=1"
+    }
+
+    /** 从已保存的本机配置还原邮箱发信配置；缺项或格式不对返回 null */
+    private fun savedEmailConfig(): EmailSender.Config? {
+        val domain = SettingsStore.getEmailDomain(this)
+        val prefix = SettingsStore.getEmailPrefix(this).trim()
+        val password = SettingsStore.getEmailPassword(this).trim()
+        val recipients = SettingsStore.getEmailRecipients(this)
+        if (prefix.isEmpty() || password.isEmpty() || recipients.isEmpty()) return null
+        val email: String
+        val server: EmailSender.Server
+        if (domain == EmailSender.OTHER) {
+            val host = SettingsStore.getEmailHost(this).trim()
+            val port = SettingsStore.getEmailPortText(this).toIntOrNull()
+            if (host.isEmpty() || port == null || port !in 1..65535) return null
+            email = prefix
+            server = EmailSender.Server(host, port, SettingsStore.getEmailSsl(this), SettingsStore.getEmailStartTls(this))
+        } else {
+            email = prefix + domain
+            server = EmailSender.presetServer(domain) ?: return null
+        }
+        if (!isValidEmail(email) || recipients.any { !isValidEmail(it) }) return null
+        return EmailSender.Config(
+            email = email,
+            password = password,
+            nickname = SettingsStore.getEmailNickname(this),
+            server = server,
+            recipients = recipients,
+            subject = SettingsStore.getEmailSubject(this),
+            recipientNicknames = SettingsStore.getEmailRecipientNicknames(this).let { nicks ->
+                recipients.indices.map { i -> nicks.getOrElse(i) { "" } }
+            }
+        )
+    }
+
+    /** 当前屏幕上的地址是否已真正解析成功（「正在获取地址…」等占位/失败文案不算） */
+    private fun hasRealAddressForShare(): Boolean =
+        ::tvAddress.isInitialized && isRealAddress(tvAddress.text?.toString())
+
+    /** APP 启动后首次真实定位成功且地址解析成功：若开启「APP首次启动时发送邮件」，静默发一封位置邮件；每次启动只发一次 */
+    private fun maybeAutoShareOnLaunch() {
+        if (autoSharedThisLaunch || !hasRealFix) return
+        if (!SettingsStore.getEmailAutoShareOnLaunch(this)) return
+        // 地址没真正解析成功不分享、也不占本次启动的名额：等后续解析成功再发，正文里不会出现「正在获取地址…」
+        if (!hasRealAddressForShare()) return
+        autoSharedThisLaunch = true
+        sendShareEmailSilently("首次启动")
+    }
+
+    /** 后台静默发一封位置邮件：不提示成功/失败、不写日志；发送中不重复发。suffix 直接接在正文末尾区分类型（首次启动/分享位置） */
+    private fun sendShareEmailSilently(suffix: String) {
+        if (shareEmailSending) return
+        // 地址未解析成功不发，避免把「正在获取地址…」/失败占位发出去
+        if (!hasRealAddressForShare()) return
+        val cfg = savedEmailConfig() ?: return
+        val body = locationText(true) + suffix
+        shareEmailSending = true
+        Thread {
+            try {
+                EmailSender.send(cfg, body)
+            } catch (_: Exception) {
+                // 静默发送：失败不提示
+            } finally {
+                shareEmailSending = false
+            }
+        }.start()
     }
 
     /** 点"分享位置"先弹窗二选一：发微信 / 发短信（自定义大字布局 + 真实 App 图标） */
@@ -2047,6 +4091,9 @@ class MainActivity : AppCompatActivity() {
         if (!hasFix) {
             bigToast("还没有定位成功，请稍后再试")
             return
+        }
+        if (SettingsStore.getEmailSendOnShare(this)) {
+            sendShareEmailSilently("分享位置")
         }
         val view = layoutInflater.inflate(R.layout.dialog_share_chooser, null)
         val dialog = androidx.appcompat.app.AlertDialog.Builder(this)
@@ -2181,7 +4228,6 @@ class MainActivity : AppCompatActivity() {
             ActivityCompat.shouldShowRequestPermissionRationale(this, Manifest.permission.SEND_SMS)
         if (canAskAgain) {
             SettingsStore.setAskedSmsPermission(this, true)
-            AppLogger.log("SMS", "申请 SEND_SMS 权限（已申请过=$asked）")
             ActivityCompat.requestPermissions(
                 this, arrayOf(Manifest.permission.SEND_SMS), 300
             )
@@ -2217,7 +4263,6 @@ class MainActivity : AppCompatActivity() {
                     Uri.parse("package:$packageName")
                 )
             )
-            AppLogger.log("SMS", "跳转应用设置页 打开短信权限")
         } catch (e: Exception) {
             AppLogger.log("SMS", "打开应用设置失败 ${e.javaClass.simpleName}: ${e.message}")
             bigToast("请手动到 设置 → 应用 → 我在哪 → 权限 里打开短信")
@@ -2409,7 +4454,6 @@ class MainActivity : AppCompatActivity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode != 400) return
         if (resultCode != Activity.RESULT_OK) {
-            AppLogger.log("BACKUP", "导入被取消")
             return
         }
         val uri = data?.data
@@ -2427,7 +4471,6 @@ class MainActivity : AppCompatActivity() {
         AppLogger.log("PERM", "requestCode=$requestCode results=${grantResults.joinToString()}")
         if (requestCode == 100) {
             if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                AppLogger.log("PERM", "已获定位权限")
                 startSystemLocation()
             } else {
                 SettingsStore.setAskedLocPermission(this, true)
@@ -2464,7 +4507,6 @@ class MainActivity : AppCompatActivity() {
         } else if (requestCode == 300) {
             // 发短信权限
             if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                AppLogger.log("SMS", "已获 SEND_SMS 权限")
                 sendSmsNow()
             } else {
                 SettingsStore.setAskedSmsPermission(this, true)
@@ -2525,6 +4567,15 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         // 回到前台恢复屏幕常亮
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // 语音引擎放久可能被系统回收（对象还在但已失联）：隔超过 60 秒就静默重建一次，
+        // 用户切回来第一次点朗读就能用，不必等点击后再自愈。
+        if (tts != null && !ttsInitInFlight && !isSpeaking &&
+            System.currentTimeMillis() - ttsLastActiveAt > 60_000L) {
+            try { tts?.shutdown() } catch (_: Exception) { }
+            tts = null
+            ttsReady = false
+            initTts(force = true)
+        }
         // App 回到前台：已有权限时恢复定位监听（首次进入由 onCreate 的 requestLocation 负责）
         if (::tvStatus.isInitialized) {
             val fine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
@@ -2538,6 +4589,8 @@ class MainActivity : AppCompatActivity() {
                     setStatus("正在定位…请稍等几秒")
                 }
                 startSystemLocation()
+                // ②③ 走独立一路 2 秒快刷；①④ 仍由上面那路按 Key 间隔驱动
+                startFastLocation()
             }
         }
     }
@@ -2546,9 +4599,15 @@ class MainActivity : AppCompatActivity() {
         super.onPause()
         // App 切到后台：清除屏幕常亮，恢复系统自动熄屏
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // 切后台停掉定位点数的定时刷新，避免后台空转
+        if (::tvStatus.isInitialized) tvStatus.removeCallbacks(locProgressTick)
         // 注销定位监听，停止耗电；同时停止朗读
         stopSystemLocation()
+        stopFastLocation()
+        // 卫星信息 / 基站信息已改为独立页面：它们的回调各自在 onPause 里注销，
+        // 这里只负责主界面自己的定位与快刷，不再关闭任何面板
         if (isSpeaking) {
+            stopSynthPlayback()
             tts?.stop()
             resetSpeakButton()
         }
@@ -2557,14 +4616,40 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         stopSystemLocation()
+        stopFastLocation()
         if (smsReceiverRegistered) {
             try { unregisterReceiver(smsSentReceiver) } catch (_: Exception) { }
             smsReceiverRegistered = false
         }
         btnSpeak.removeCallbacks(speakTimeout)
-        if (isSpeaking) tts?.stop()
+        btnSpeak.removeCallbacks(ttsAliveWatch)
+        btnSpeak.removeCallbacks(ttsInitTimeout)
+        try { ttsPendingEngine?.shutdown() } catch (_: Exception) { }
+        ttsPendingEngine = null
+        pendingSpeak = null
+        stopSynthPlayback()
+        if (isSpeaking) try { tts?.stop() } catch (_: Exception) { }
         tts?.shutdown()
         geocodeExecutor.shutdownNow()
         poiExecutor.shutdownNow()
+        shortAddrExecutor.shutdownNow()
+        // 退出 App 自动恢复成正常定位：测试开关不落盘、不留成常开
+        netOnlyTest = false
+    }
+
+    private companion object {
+        /** 主界面「短地址 / 经纬度」的刷新节拍：每 2 秒一次，不受 Key 里的定位间隔限制 */
+        const val FAST_REFRESH_MS = 2_000L
+
+        /**
+         * 测试开关：只用网络定位（基站 / Wi-Fi），不请求 GPS。
+         * 只放内存里，不写设置 —— 退出 App（Activity 销毁 / 进程结束）自动恢复成 false。
+         */
+        @Volatile
+        var netOnlyTest = false
+
+        /** 本次启动是否已自动分享过位置邮件：只在内存里，每次冷启动 APP 重置一次 */
+        @Volatile
+        var autoSharedThisLaunch = false
     }
 }

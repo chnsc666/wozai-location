@@ -10,6 +10,7 @@
     android:paddingBottom="16dp">
 
     <TextView
+        android:id="@+id/navTitle"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:text="导航到常用位置"
@@ -20,10 +21,11 @@
         android:paddingBottom="8dp" />
 
     <TextView
+        android:id="@+id/navHint"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="点一下要去的地点，就会打开高德地图"
-        android:textSize="17sp"
+        android:text="先选去的地方，再选怎么去"
+        android:textSize="20sp"
         android:textColor="#666666"
         android:gravity="center"
         android:paddingBottom="18dp" />

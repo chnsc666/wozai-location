@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- 基站信息：长按桌面图标直接进，独立任务栈，关闭即回桌面 -->
+    <shortcut
+        android:shortcutId="cell_info"
+        android:enabled="true"
+        android:icon="@drawable/shortcut_cell"
+        android:shortcutShortLabel="@string/shortcut_cell_short"
+        android:shortcutLongLabel="@string/shortcut_cell_long">
+        <intent
+            android:action="android.intent.action.MAIN"
+            android:targetPackage="com.wozai.app"
+            android:targetClass="com.wozai.app.CellInfoActivity" />
+    </shortcut>
+
+    <!-- 坐标转换：同上 -->
+    <shortcut
+        android:shortcutId="coord_tool"
+        android:enabled="true"
+        android:icon="@drawable/shortcut_coord"
+        android:shortcutShortLabel="@string/shortcut_coord_short"
+        android:shortcutLongLabel="@string/shortcut_coord_long">
+        <intent
+            android:action="android.intent.action.MAIN"
+            android:targetPackage="com.wozai.app"
+            android:targetClass="com.wozai.app.CoordToolActivity" />
+    </shortcut>
+
+</shortcuts>

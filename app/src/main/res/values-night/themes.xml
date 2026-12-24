@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 夜间模式：三个自用页面跟着系统深色模式切换；老人主界面不在此列，始终浅色 -->
+
+    <style name="Theme.CoordTool" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:statusBarColor">@color/m3_surface</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowBackground">@color/m3_surface</item>
+    </style>
+
+    <style name="Theme.Trend" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:statusBarColor">@color/m3_surface</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowBackground">@color/m3_surface</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+
+    <style name="Theme.CellInfo" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:statusBarColor">@color/m3_surface</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowBackground">@color/m3_surface</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+</resources>

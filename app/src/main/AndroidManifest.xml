@@ -4,6 +4,8 @@
     <!-- 定位权限：精确 + 粗略 -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <!-- 设备动作与方向：部分国产 ROM 用它管控加速度计/磁力计数据，不给就收不到罗盘朝向 -->
+    <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
     <!-- 联网权限：调用高德逆地理编码接口 -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -30,6 +32,8 @@
         <package android:name="com.tencent.mm" />
         <!-- 步行导航直接调起高德地图 App（Android 11+ 需声明包名才能启动） -->
         <package android:name="com.autonavi.minimap" />
+        <!-- 坐标转换小窗「百度打开」调起百度地图 App；漏了这条会误判成未安装 -->
+        <package android:name="com.baidu.BaiduMap" />
         <!-- 读取系统默认短信 App 图标 -->
         <intent>
             <action android:name="android.intent.action.SENDTO" />
@@ -55,7 +59,39 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+
+            <!-- 长按桌面图标的静态快捷方式：基站信息 / 坐标转换 -->
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
         </activity>
+
+        <!-- 快捷方式入口须 exported；空 affinity 让快捷方式进独立任务栈，关闭直接回桌面 -->
+        <activity
+            android:name=".CoordToolActivity"
+            android:exported="true"
+            android:taskAffinity=""
+            android:screenOrientation="portrait"
+            android:theme="@style/Theme.CoordTool" />
+
+        <activity
+            android:name=".TrendActivity"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@style/Theme.Trend" />
+
+        <activity
+            android:name=".SatelliteActivity"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@style/Theme.SubPage" />
+
+        <activity
+            android:name=".CellInfoActivity"
+            android:exported="true"
+            android:taskAffinity=""
+            android:screenOrientation="portrait"
+            android:theme="@style/Theme.CellInfo" />
     </application>
 
 </manifest>

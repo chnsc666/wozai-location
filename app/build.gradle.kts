@@ -21,8 +21,8 @@ android {
         applicationId = "com.wozai.app"
         minSdk = 24          // 覆盖 Android 7.0 及以上，兼容大部分老人机/子女淘汰机
         targetSdk = 34
-        versionCode = 6
-        versionName = "0.6.6"
+        versionCode = 144
+        versionName = "1.0.23"
     }
 
     // AGP 8 默认不再生成 BuildConfig；AppLogger 需要 VERSION_NAME/DEBUG 写进日志
@@ -49,7 +49,8 @@ android {
     buildTypes {
         // 正式版已内置日志导出，不再单独出 debug 测试版
         release {
-            signingConfig = signingConfigs.getByName("release")
+            // 没有 keystore.properties 时（如他人克隆源码）不配置签名，产出未签名 APK，避免构建失败
+            signingConfig = if (keystorePropertiesFile.exists()) signingConfigs.getByName("release") else null
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }

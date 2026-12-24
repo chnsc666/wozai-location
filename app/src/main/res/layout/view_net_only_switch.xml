@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 运行日志弹窗里的测试开关：只走基站 / Wi-Fi，不请求卫星定位。只在内存里生效，退出 App 自动恢复。 -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:paddingLeft="20dp"
+    android:paddingRight="20dp"
+    android:paddingTop="10dp"
+    android:paddingBottom="2dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical">
+
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/swNetOnly"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="10dp" />
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="仅用网络定位（测试）"
+                android:textSize="16sp"
+                android:textColor="#1F2429" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- 说明合成一句，放在开关下方整行铺开，给足宽度；长句自然折行，不缩字号 -->
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:text="打开后只走基站 / Wi-Fi，卫星不参与；退出 App 自动恢复。"
+        android:textSize="13sp"
+        android:textColor="#888780" />
+</LinearLayout>

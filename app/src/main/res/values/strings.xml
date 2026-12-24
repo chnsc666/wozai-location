@@ -1,4 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">我在哪</string>
+    <string name="shortcut_cell_short">基站信息</string>
+    <string name="shortcut_cell_long">基站信息</string>
+    <string name="shortcut_coord_short">坐标转换</string>
+    <string name="shortcut_coord_long">坐标转换</string>
 </resources>
